@@ -263,10 +263,10 @@ fn step_assumes_metres_only_when_no_units_are_declared() {
             #4=POLY_LOOP('',(#1,#2,#3));{units}ENDSEC;END-ISO-10303-21;"
         )
     };
-    assert!(step::read(file("").as_bytes(), &Limits::default()).is_ok(), "unitless input keeps the metre fallback");
+    step::read(file("").as_bytes(), &Limits::default()).expect("unitless input keeps the metre fallback");
 
     let context = "#11=(GEOMETRIC_REPRESENTATION_CONTEXT(3)GLOBAL_UNIT_ASSIGNED_CONTEXT((#10))REPRESENTATION_CONTEXT('Context','3D'));";
-    assert!(step::read(file(&format!("#10=SI_UNIT(.MILLI.,.METRE.);{context}")).as_bytes(), &Limits::default()).is_ok());
+    step::read(file(&format!("#10=SI_UNIT(.MILLI.,.METRE.);{context}")).as_bytes(), &Limits::default()).unwrap();
     for (what, units) in [
         ("a dangling unit reference", context.to_owned()),
         ("only an angle unit", format!("#10=(NAMED_UNIT(*)PLANE_ANGLE_UNIT()SI_UNIT($,.RADIAN.));{context}")),
