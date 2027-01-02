@@ -1,9 +1,11 @@
 //! `MeasureCx`: step 5's read view of a component.
 
-use crate::contract::{Component, Resolved, Show, ValueOf};
+use crate::contract::label::CaptionWidth;
+use crate::contract::{ColumnLead, Component, Resolved, Show, ValueOf};
 use crate::primitives::{LeastLayout, TextEnv, TextLayout, TextRun};
 use crate::runtime::commands::{self, CommandRef, ResolvedCommand};
 use crate::runtime::env::{EnvView, Label};
+use crate::runtime::frame::{self, PerViewport, Stamped};
 use crate::runtime::layout_memory;
 use crate::style::{ComponentStyle as _, Ink, UiTokens};
 use craft_behavior::Proposal;
@@ -310,15 +312,17 @@ impl<C: Component> MeasureCx<'_, C> {
         self.container(key, &mut self.with_changes(container), body, proposal)
     }
 
-    /// Measures a child as `PaintUi::labelled` will show it with `side`: under the inside label `side` gives it
-    /// (`FieldLayout::Inside`), and otherwise as `child` does. The label's own room is the composite's to add. The child
-    /// is measured as it is: one built for this call goes to [`built_labelled`](Self::built_labelled), and one the
-    /// composite keeps takes an app's `Change`s from [`with_changes`](Self::with_changes) first, as for
-    /// [`child`](Self::child).
+    /// Measures a child as `PaintUi::labelled` measures it with `side`: under the parent's size, the enabled state
+    /// of both parent and child, and the inside label `side` gives it. The label's own room is the composite's to
+    /// add. The child is measured as it is: one built for this call goes to [`built_labelled`](Self::built_labelled),
+    /// and one the composite keeps takes an app's `Change`s from [`with_changes`](Self::with_changes) first.
     pub fn labelled<D: Show>(&self, key: impl Hash + Debug, side: &crate::contract::SideLabel, child: &mut D, proposal: Proposal) -> Vec2 {
         let id = self.id.with(key);
-        let mut under = self.under();
-        under.inside = crate::contract::label::inside(self.env, side, under.enabled);
+        // The env the child itself is measured and shown in, which holds no command scope of the composite's own.
+        let env = crate::runtime::env::Env::of(self.ui);
+        let mut under = crate::contract::label::leaf_under((self.ui.ctx(), &env), side, child, self.enabled_size);
+        // Paint's UI is already in the composite's axis order.
+        under.ltr_axis = self.resolved.ltr_axis;
         crate::contract::measure_under(child, self.ui, Some(id), proposal, Some(&under))
     }
 
@@ -331,11 +335,34 @@ impl<C: Component> MeasureCx<'_, C> {
     /// The width the label `label` with `side` takes beside a child that `PaintUi::labelled_in_column` shows (`lead`
     /// 0) or `PaintUi::labelled_in_column_after` shows with `lead` points kept free before it: the label column of the
     /// group around the composite, which a measuring run reports the lead and the label to, or the lead and the
-    /// label's own width where no column is shared. The gap after it is the composite's to add.
+    /// label's own width where no column is shared. The gap after it is the composite's to add. Neither run reports
+    /// the child's least width with this method. Use [`Self::label_column_with_control_min`] to report it.
     pub fn label_column(&self, key: impl Hash + Debug, label: &Label, side: &crate::contract::SideLabel, lead: f32) -> f32 {
-        // The child is not known here: the column is capped as for a control of no least width.
+        self.caption_column(key, label, side, (ColumnLead::new(lead), 0.0)).width
+    }
+
+    /// The caption column, with the child's least width reported to the group. A visible caption takes its own width
+    /// plus the lead if the column cannot hold it or the column and child cannot fit beside each other in the cell.
+    /// Measure `control_min` with [`built_labelled`](Self::built_labelled) (or [`labelled`](Self::labelled)
+    /// on the child with changes applied) at [`Proposal::Min`], with the same child, key and side label used in paint. Paint with
+    /// [`ColumnLead::report_control_min`](crate::contract::ColumnLead::report_control_min) and the same lead and
+    /// [`cells`](crate::contract::ColumnLead::cells). A width of 0 or less, or one that is not a number, reports
+    /// nothing. The [`column`](crate::contract::ColumnLead::column) of `lead` is not used here.
+    pub fn label_column_with_control_min(
+        &self,
+        key: impl Hash + Debug,
+        label: &Label,
+        side: &crate::contract::SideLabel,
+        lead: impl Into<ColumnLead>,
+        control_min: f32,
+    ) -> f32 {
+        let lead = lead.into().report_control_min();
+        self.caption_column(key, label, side, (lead, control_min)).measured_after_lead(self.ui, self.scope, side, lead, control_min)
+    }
+
+    fn caption_column(&self, key: impl Hash + Debug, label: &Label, side: &crate::contract::SideLabel, room: (ColumnLead, f32)) -> CaptionWidth {
         let key = self.id.with(key).with("label");
-        crate::contract::label::caption_column(self.ui, self.scope, key, label, side, &self.under(), (lead, 0.0)).width
+        crate::contract::label::caption_column(self.ui, self.scope, key, label, side, &self.under(), room)
     }
 
     /// What the component hands the children, faces and labels it measures, which are as `paint` shows them. The `Ui`
@@ -377,10 +404,12 @@ impl<C: Component> MeasureCx<'_, C> {
         if !follows {
             return measure();
         }
+
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
         key.hash(&mut hasher);
         (scope, self.scope.key, self.ink, self.enabled_size, self.resolved.sizing.as_ref().map(std::mem::discriminant)).hash(&mut hasher);
-        // What it measures inside itself takes the order of its axis (`under`).
+
+        // Child measurements inherit the component axis
         (self.proposal == Proposal::Min, self.resolved.ltr_axis).hash(&mut hasher);
         if let Some(own) = self.resolved.adjust {
             own.hash(&mut hasher);
@@ -388,12 +417,17 @@ impl<C: Component> MeasureCx<'_, C> {
         let key = std::hash::Hasher::finish(&hasher);
         let ctx = self.ui.ctx();
         let fonts = ctx.fonts_mut(|fonts| fonts.cache_revision_and_mark_used());
-        let pass = ctx.cumulative_pass_nr();
-        if let Some(size) = crate::runtime::egui::memory::with::<KeptMeasures, _>(ctx, |kept| kept.get(self.id, key, &fonts, pass)) {
+        let facts = frame::facts(ctx);
+        let pass = facts.pass_nr;
+        let cached = KeptMeasures::with(ctx, facts, |kept| kept.get(self.id, key, &fonts, pass));
+        if let Some(size) = cached {
             return size;
         }
+
+        // A child can ask for another kept size during measurement
         let size = measure();
-        crate::runtime::egui::memory::with::<KeptMeasures, _>(ctx, |kept| kept.keep(self.id, KeptMeasure { key, fonts, size, used: pass }));
+        KeptMeasures::with(ctx, facts, |kept| kept.keep(self.id, KeptMeasure { key, fonts, size, used: pass }));
+
         size
     }
 
@@ -422,29 +456,45 @@ struct KeptMeasure {
 
 /// The sizes `MeasureCx::kept` keeps, by component: the last two keys of each, the newer first.
 #[derive(Default)]
-struct KeptMeasures {
+pub(crate) struct KeptMeasures {
     by_id: egui::IdMap<[Option<KeptMeasure>; 2]>,
-    /// The pass of the last prune.
-    pass: u64,
+    /// Lower bound on the last use of every size in this viewport.
+    oldest: u64,
 }
 
 impl KeptMeasures {
+    fn with<R>(ctx: &egui::Context, facts: frame::PassFacts, read: impl FnOnce(&mut Self) -> R) -> R {
+        PerViewport::<Stamped<KeptMeasures>>::with_pass(ctx, facts.viewport, facts.pass_nr, |kept, _| kept.expire(facts.pass_nr), read)
+    }
+
+    fn expire(&mut self, pass: u64) {
+        if pass.saturating_sub(self.oldest) >= KEPT_UNUSED_PASSES {
+            self.prune(pass);
+        }
+    }
+
     /// The size kept for `id` under `key` with `fonts`, marked read in `pass`.
     fn get(&mut self, id: Id, key: u64, fonts: &egui::epaint::text::FontCacheRevision, pass: u64) -> Option<Vec2> {
-        if self.pass != pass {
-            self.pass = pass;
-            self.by_id.retain(|_, slots| {
-                for slot in slots.iter_mut() {
-                    if slot.as_ref().is_some_and(|kept| pass.saturating_sub(kept.used) >= KEPT_UNUSED_PASSES) {
-                        *slot = None;
-                    }
-                }
-                slots.iter().any(Option::is_some)
-            });
-        }
         let kept = self.by_id.get_mut(&id)?.iter_mut().flatten().find(|kept| kept.key == key && kept.fonts == *fonts)?;
         kept.used = pass;
         Some(kept.size)
+    }
+
+    /// Skip scanning the whole cache again until at least one surviving size could expire.
+    fn prune(&mut self, pass: u64) {
+        let mut oldest = pass;
+        self.by_id.retain(|_, slots| {
+            for slot in slots.iter_mut() {
+                let Some(kept) = slot else { continue };
+                if pass.saturating_sub(kept.used) >= KEPT_UNUSED_PASSES {
+                    *slot = None;
+                } else {
+                    oldest = oldest.min(kept.used);
+                }
+            }
+            slots.iter().any(Option::is_some)
+        });
+        self.oldest = oldest;
     }
 
     /// Keeps `kept` as `id`'s newest size; the older of its two goes.
