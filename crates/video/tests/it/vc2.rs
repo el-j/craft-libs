@@ -573,7 +573,7 @@ fn slice_size_scaler_may_exceed_one_byte() {
 fn a_different_horizontal_wavelet_is_refused_not_ignored() {
     let same = format!("1{}0", uint(3));
     let other = format!("1{}0", uint(1));
-    assert!(decode_frame(&small_picture(3, &same, 1, &[])).is_ok());
+    decode_frame(&small_picture(3, &same, 1, &[])).unwrap();
     assert!(matches!(decode_frame(&small_picture(3, &other, 1, &[])), Err(Error::Unsupported(_))));
 }
 
