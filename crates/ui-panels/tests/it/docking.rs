@@ -587,6 +587,41 @@ fn a_double_click_as_the_sizes_start_to_be_held_asks_for_no_reset() {
     }
 }
 
+/// A click on a button that the divider takes the place of is not the first click of a double click on the divider: the
+/// next press there asks for no reset, and the one after it does.
+#[trial]
+fn a_press_on_a_divider_that_follows_a_click_on_a_button_asks_for_no_reset() {
+    use craft_ui::buttons::Button;
+    use craft_ui::contract::Show as _;
+    let split = Rc::new(Cell::new(true));
+    let resets = Rc::new(Cell::new(0_usize));
+    let mut fixture = Fixture::new({
+        let (split, resets) = (split.clone(), resets.clone());
+        move |ui| {
+            if !split.get() {
+                let room = ui.max_rect();
+                Button::new("Split").show_at(ui, room);
+                return;
+            }
+            let limits = |_: &usize| SizeLimits::at_least(vec2(40.0, 40.0));
+            let area = SplitArea::pair("Pair", Axis::X, (0, 1), SplitSize::FixedFirst(200.0), FrameRules::new(&limits), 0).show(ui, |_, _| ());
+            resets.set(resets.get() + usize::from(area.output.reset.is_some()));
+        }
+    });
+    fixture.room(vec2(600.0, 200.0)).settle();
+    let at = fixture.by_role(Role::SPLITTER).first().expect("the divider is exposed").center();
+    split.set(false);
+    fixture.settle();
+    assert!(fixture.by_label("Split").expect("the button shows").rect.contains(at), "the button covers the divider's place");
+    fixture.click_at(at);
+    split.set(true);
+    fixture.idle(2);
+    fixture.click_at(at);
+    assert_eq!(resets.get(), 0, "one press on the divider");
+    fixture.click_at(at);
+    assert_eq!(resets.get(), 1, "two presses on the divider");
+}
+
 /// A pair whose second pane folds: the divider's fold button asks for the fold by click or Enter and starts no
 /// resize, the folded pane takes no room, and a drag on the rest of the divider still resizes.
 #[trial]
@@ -675,6 +710,26 @@ fn dock_panel_returns_a_closed_and_reopened_float_to_its_own_split() {
     run(&mut workspace, DockCommands::DockPanel);
     assert_eq!(workspace.layout().root, docked.root, "Library is back below Explorer in its own frame, at the split size it had");
     assert!(workspace.layout().floating.is_empty(), "its window closes");
+}
+
+/// A stacked rail with invalid heights keeps the minimum and maximum of an ordinary group.
+#[trial]
+fn a_stacked_rail_with_invalid_heights_keeps_its_panel_limits() {
+    let sizes = sizes();
+    let room = Rect::from_min_size(Pos2::ZERO, vec2(600.0, 300.0));
+    let limits = |panel: &usize| {
+        if *panel == EXPLORER { SizeLimits::new(vec2(80.0, 60.0), vec2(600.0, 100.0)) } else { SizeLimits::at_least(vec2(80.0, 20.0)) }
+    };
+    let base = FrameRules::new(&limits);
+    for wanted in [0.0, 240.0] {
+        let root = Node::split(Axis::Y, SplitSize::FixedFirst(wanted), Node::tabs(vec![EXPLORER], 0), Node::tabs(vec![LIBRARY], 0));
+        let shown = |rules: &FrameRules<'_, usize>| frames(&root, room, &sizes, rules, false).groups[0].rect;
+        let ordinary = shown(&base);
+        for pair in [[f32::NAN, 70.0], [0.0, f32::INFINITY], [-1.0, 70.0], [0.0, SizeLimits::BOUND + 1.0], [50.0, 40.0]] {
+            let heights = |panel: &usize| (*panel == EXPLORER).then_some(pair);
+            assert_eq!(shown(&base.rail_heights(&heights)), ordinary, "{pair:?} leaves the group at its ordinary size when it asks for {wanted}");
+        }
+    }
 }
 
 #[trial]
