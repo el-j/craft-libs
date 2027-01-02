@@ -12,8 +12,9 @@
 //! the portal's answer races the cancel and the portal leaving the bus, and a cancel closes the
 //! portal's request. How each answer reads is [`classify`]'s one rule.
 //!
-//! The dialog is attached to the window on X11. On Wayland it has no parent: naming the window to
-//! the portal needs an xdg-foreign handle, which takes `unsafe` code the workspace forbids.
+//! The dialog is attached to an X11 window in an X11 session, and in a Wayland session (the window
+//! runs through XWayland) only on GNOME: see [`attachable`]. A Wayland window is no parent: naming it
+//! to the portal needs an xdg-foreign handle, which takes `unsafe` code the workspace forbids.
 
 use std::collections::HashMap;
 use std::future::Future;
@@ -23,11 +24,12 @@ use std::sync::{Arc, Mutex};
 use std::task::{Poll, Waker};
 use std::time::{Duration, Instant};
 
+use craft_host::target::DesktopKind;
 use raw_window_handle::RawWindowHandle;
 use zbus::zvariant::{OwnedObjectPath, OwnedValue, Value};
 
-use crate::service::normal;
-use crate::{FileDialog, Filter};
+use crate::service::{ends_with_extension, matches_suffix_pattern, normal, suggested_type, supported_suffix};
+use crate::{Answer, DialogAnswer, FileDialog, Filter, SaveHint};
 
 /// How soon an empty answer means the dialog never showed: a portal that fails answers at once
 /// (#2999), and no user closes a file dialog this quickly.
@@ -38,7 +40,7 @@ pub(crate) const CLOSED_AT_ONCE: &str = "the system file dialog closed at once";
 
 /// The cause of a Save whose file type the portal did not report and the typed name does not
 /// tell: no dialog can answer it, and a guessed type would write the wrong format.
-const AMBIGUOUS: &str = "ambiguous file type";
+pub(crate) const AMBIGUOUS: &str = "ambiguous file type";
 
 /// The portal's bus name.
 const PORTAL: &str = "org.freedesktop.portal.Desktop";
@@ -48,8 +50,12 @@ const PORTAL: &str = "org.freedesktop.portal.Desktop";
 pub(crate) struct SaveRequest {
     /// The portal's parent window identifier (`x11:<xid>`), or empty.
     pub parent: String,
-    /// The name the dialog shows: the stem of the suggested file (`test`), see
-    /// [`crate::service::dialog_file_name`].
+    /// The name the dialog shows. A dialog that explicitly keeps its extension shows the whole name.
+    /// When the recipient settles the picked type, an offered glob other than `*` that matches
+    /// the suggested basename as `*.{pattern}`, ignoring ASCII case, also keeps the whole name.
+    /// When neither rule keeps the whole name, the picked-type hint allows the longest offered
+    /// literal suffix to be hidden if it has no ASCII uppercase letters. A nonempty suffix with
+    /// no ASCII uppercase letters can also be hidden if the stem has no extension of its own.
     pub name: Option<String>,
     /// The folder the dialog opens in.
     pub folder: Option<PathBuf>,
@@ -57,25 +63,114 @@ pub(crate) struct SaveRequest {
     pub filters: Vec<Filter>,
     /// The filter the dialog starts on.
     pub current: Option<usize>,
+    /// The suffix removed from the shown name, when the recipient settles the picked type.
+    omitted_suffix: Option<String>,
+    /// The whole suggested name, which the dialog may show without its suffix.
+    suggested: Option<String>,
 }
 
 impl SaveRequest {
-    /// The portal request for a Save `dialog` attached to the window `parent` names. The dialog
-    /// starts on the type that lists the suggested name's extension, else the first, so a name
-    /// left alone keeps its extension: the app lists the type it suggests among its filters.
+    /// The portal request for a Save `dialog` attached to the window `parent` names. When the
+    /// recipient settles the picked type, the longest matching literal suffix identifies the initial
+    /// type, and any offered glob other than `*` that matches the suggested basename as
+    /// `*.{pattern}`, ignoring ASCII case, keeps the suggestion whole. A valid filter in `hint`
+    /// takes precedence when choosing the initial type.
     // pc: apps/photocraft/src/services.rs:244-280 show_file_dialog (the Linux Save request)
-    pub(crate) fn new(dialog: &FileDialog, parent: String) -> Self {
+    pub(crate) fn new(dialog: &FileDialog, hint: SaveHint, parent: String) -> Self {
         let suggested = dialog.file_name.as_deref().and_then(|n| Path::new(n).file_name()).map(|n| n.to_string_lossy().into_owned());
-        let ext = suggested.as_deref().and_then(|n| Path::new(n).extension()).map(|e| e.to_string_lossy().to_ascii_lowercase());
-        let current = ext.and_then(|ext| dialog.filters.iter().position(|f| f.extensions.iter().any(|e| normal(e) == ext))).or(Some(0));
+        let current = hint
+            .filter
+            .filter(|&at| at < dialog.filters.len())
+            .or_else(|| {
+                let name = suggested.as_deref()?;
+                if hint.picked_type {
+                    suggested_type(dialog.filters.iter().map(|filter| filter.extensions.as_slice()), name)
+                } else {
+                    dialog.filters.iter().position(|filter| filter.extensions.iter().any(|ext| ends_with_extension(name, ext)))
+                }
+            })
+            .or(Some(0));
+        // Keep the suggestion whole under the picked-type hint if an offered glob other than `*` matches it.
+        let matches_glob = hint.picked_type
+            && suggested.as_deref().is_some_and(|name| {
+                dialog.filters.iter().flat_map(|filter| &filter.extensions).any(|extension| matches_suffix_pattern(name, extension))
+            });
+        let cut = !hint.keeps_extension && !matches_glob;
+        let stripped = suggested.as_deref().filter(|_| hint.picked_type && cut).and_then(|name| {
+            offered_suffix(name, dialog.filters.iter().flat_map(|filter| &filter.extensions)).or_else(|| {
+                // A suffix no type lists is left off as for a raw caller, and recorded.
+                let (stem, suffix) = name.rsplit_once('.')?;
+                (crate::service::dialog_file_name(name, true).as_deref() == Some(stem)).then(|| (stem, suffix.to_owned()))
+            })
+        });
         Self {
             parent,
-            name: dialog.file_name.as_deref().and_then(|n| crate::service::dialog_file_name(n, true)),
+            name: stripped
+                .as_ref()
+                .map(|(stem, _)| (*stem).to_owned())
+                .or_else(|| suggested.as_deref().and_then(|name| crate::service::dialog_file_name(name, cut))),
             folder: dialog.directory.clone(),
             filters: dialog.filters.clone(),
             current: current.filter(|_| !dialog.filters.is_empty()),
+            omitted_suffix: stripped.map(|(_, suffix)| suffix),
+            suggested,
         }
     }
+
+    /// Records the portal's raw answer and the chosen name when a suffix was hidden and
+    /// the submitted basename still matches the name shown.
+    fn answer(&self, saved: Saved) -> SaveOutcome {
+        let filter = saved.filter.as_deref().and_then(|label| {
+            let mut matches = self.filters.iter().enumerate().filter(|(_, filter)| filter.name == label);
+            let (index, _) = matches.next()?;
+            matches.next().is_none().then_some(index)
+        });
+        let untouched = saved.path.file_name().and_then(|name| name.to_str()) == self.name.as_deref();
+        // A name left as the dialog showed it stands for the whole suggested one.
+        let ambiguous = |path: &Path| SaveOutcome::Ambiguous {
+            path: self.suggested.as_deref().filter(|_| untouched).map_or_else(|| path.to_path_buf(), |name| path.with_file_name(name)),
+            started_on: self.current,
+        };
+        let omitted = self.omitted_suffix.as_deref().filter(|_| untouched);
+        let settled_portal_path = if let Some(suffix) = omitted {
+            let chosen = filter.and_then(|index| self.filters.get(index)).or_else(|| self.filters.first());
+            let offered = chosen.map_or(&[][..], |filter| filter.extensions.as_slice());
+            let settled = with_untouched_suffix(&saved.path, suffix, offered);
+            if filter.is_none() && self.filters.iter().skip(1).any(|f| with_untouched_suffix(&saved.path, suffix, &f.extensions) != settled) {
+                return ambiguous(&saved.path);
+            }
+            Some(settled)
+        } else {
+            if filter.is_none() && is_ambiguous(&self.filters, &saved.path) {
+                return ambiguous(&saved.path);
+            }
+            None
+        };
+        SaveOutcome::Saved(DialogAnswer { answer: Answer::Saved { path: saved.path, filter }, settled_portal_path, given: None })
+    }
+}
+
+/// The portal leaves the entered name alone when the filter changes. Remove an offered lowercase
+/// suffix from the initial name so the selected type can supply its own. The longest offered suffix
+/// in any letter case is the one considered: `backup.TAR.gz` stays whole where `tar.gz` is offered,
+/// even if another type offers `gz`.
+fn offered_suffix<'a, 'ext>(name: &'a str, extensions: impl Iterator<Item = &'ext String>) -> Option<(&'a str, String)> {
+    let suffix =
+        extensions.filter(|extension| ends_with_extension(name, extension)).filter_map(|ext| supported_suffix(ext)).max_by_key(String::len)?;
+    let stem = name.strip_suffix(suffix.as_str())?.strip_suffix('.')?;
+    Some((stem, suffix))
+}
+
+/// Settle a name the person accepted exactly as shown. A dot at the end of that stem belongs
+/// to the name. The original suffix returns when the chosen type lists it (a compound or alternate
+/// suffix) or names no suffix of its own (`*`, or no type offered).
+fn with_untouched_suffix(answered: &Path, original: &str, chosen: &[String]) -> PathBuf {
+    let listed = chosen.iter().any(|ext| normal(ext) == original);
+    let own = chosen.iter().find_map(|ext| supported_suffix(ext)).filter(|_| !listed);
+    let mut path = answered.as_os_str().to_owned();
+    path.push(".");
+    path.push(own.as_deref().unwrap_or(original));
+    PathBuf::from(path)
 }
 
 /// What the user chose: the path, as typed, and the label of the file type picked.
@@ -127,15 +222,19 @@ impl Cancel {
 /// How a portal Save ended.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum SaveOutcome {
-    /// The user saved to this path, as typed, with the index of the file type picked (into the
-    /// request's filters) when the portal reported one.
-    Saved(PathBuf, Option<usize>),
+    /// The saved path, picked type and any name that follows from an unchanged portal stem.
+    Saved(DialogAnswer),
     /// The user cancelled, or the Save was cancelled.
     Cancelled,
-    /// The portal could not show the dialog: the caller shows rfd's.
+    /// The portal could not show the dialog: the caller shows rfd's. The reason is for the log and names no file.
     UseRfd(String),
     /// The file type picked is ambiguous: no dialog can answer.
-    Unavailable(String),
+    Ambiguous {
+        /// The path the user gave, for the in-app chooser to start from.
+        path: PathBuf,
+        /// The type the dialog started on, which the user may have changed.
+        started_on: Option<usize>,
+    },
 }
 
 /// What a portal response means for a Save.
@@ -170,7 +269,10 @@ pub(crate) fn classify(code: u32, elapsed: Duration, cancel_queued: bool, backen
         0 => {}
         1 => return Decision::Cancelled,
         2 if elapsed < TOO_QUICK => return Decision::Retry,
-        2 => return Decision::Cancelled,
+        2 => {
+            log::info!("the portal's Save dialog ended without an answer (response 2) after {} ms", elapsed.as_millis());
+            return Decision::Cancelled;
+        }
         _ => return Decision::Unavailable(format!("the save dialog failed (portal response {code})")),
     }
     match saved(results) {
@@ -179,19 +281,43 @@ pub(crate) fn classify(code: u32, elapsed: Duration, cancel_queued: bool, backen
     }
 }
 
-/// The file and type a code-0 response names.
+/// The file and type a code-0 response names. The error goes to the log and names no file.
 fn saved(results: &HashMap<String, OwnedValue>) -> Result<Saved, String> {
-    let uris: Vec<String> = results
-        .get("uris")
-        .ok_or("no file in the portal's answer")?
-        .try_clone()
-        .map_err(|e| e.to_string())?
-        .try_into()
-        .map_err(|e: zbus::zvariant::Error| e.to_string())?;
+    let uris = results.get("uris").ok_or("no file in the portal's answer")?;
+    let uris: Vec<String> = uris.try_clone().and_then(Vec::try_from).map_err(|_| "invalid file list in the portal's answer")?;
     let uri = uris.first().ok_or("no file in the portal's answer")?;
-    let path = file_uri_path(uri).ok_or_else(|| format!("not a local file: {uri}"))?;
+    let path = file_uri_path(uri).ok_or("the portal's answer is not a local file")?;
     let filter = results.get("current_filter").and_then(|v| filter_label(v));
     Ok(Saved { path, filter })
+}
+
+/// `window` when a file dialog of the portal can be attached to it, in the session the environment
+/// variables `var` reads describe. An X11 window in a Wayland session runs through XWayland: it is
+/// returned only where the compositor is GNOME's.
+pub(crate) fn attachable(window: Option<RawWindowHandle>, var: &dyn Fn(&str) -> Option<String>) -> Option<RawWindowHandle> {
+    // Under another compositor GNOME's file chooser can crash on such a parent (niri issue 4691),
+    // and KDE's portal ignores it.
+    window.filter(|window| {
+        let x11 = matches!(window, RawWindowHandle::Xlib(_) | RawWindowHandle::Xcb(_));
+        !x11 || !is_wayland_session(var) || is_mutter_session(var)
+    })
+}
+
+/// Whether the session is Wayland: `WAYLAND_DISPLAY`, `WAYLAND_SOCKET` or the own variable of a
+/// Wayland compositor is set and not empty, or `XDG_SESSION_TYPE` says so. The compositor's variable
+/// still tells it for an app that was started without the Wayland ones to make it use X11.
+fn is_wayland_session(var: &dyn Fn(&str) -> Option<String>) -> bool {
+    ["WAYLAND_DISPLAY", "WAYLAND_SOCKET", "NIRI_SOCKET", "SWAYSOCK", "HYPRLAND_INSTANCE_SIGNATURE"]
+        .iter()
+        .any(|name| var(name).is_some_and(|value| !value.is_empty()))
+        || var("XDG_SESSION_TYPE").is_some_and(|kind| kind.eq_ignore_ascii_case("wayland"))
+}
+
+/// Whether the desktop runs on GNOME's compositor. Budgie counts as GNOME by its names and has
+/// another compositor on Wayland.
+fn is_mutter_session(var: &dyn Fn(&str) -> Option<String>) -> bool {
+    let budgie = |name: &&str| var(name).is_some_and(|value| value.to_ascii_lowercase().contains("budgie"));
+    DesktopKind::from_vars(var) == DesktopKind::Gnome && !["XDG_CURRENT_DESKTOP", "XDG_SESSION_DESKTOP", "DESKTOP_SESSION"].iter().any(budgie)
 }
 
 /// The portal's parent window identifier for `window`: `x11:<xid>` on X11, empty elsewhere.
@@ -204,11 +330,24 @@ pub(crate) fn parent_id(window: Option<RawWindowHandle>) -> String {
     }
 }
 
+/// The category of a D-Bus error, for the log. The error's own text can hold the session's address or
+/// a file path.
+fn bus_failure(error: zbus::Error) -> &'static str {
+    match error {
+        zbus::Error::Address(_) => "invalid D-Bus address",
+        zbus::Error::Connection(..) | zbus::Error::InputOutput(_) => "D-Bus connection failed",
+        zbus::Error::Handshake(_) => "D-Bus handshake failed",
+        zbus::Error::MethodError(..) | zbus::Error::FDO(_) => "D-Bus method call failed",
+        zbus::Error::Variant(_) | zbus::Error::InvalidReply => "invalid D-Bus reply",
+        _ => "D-Bus request failed",
+    }
+}
+
 /// Shows the portal's Save dialog and waits for its answer, the portal leaving the bus or
 /// `cancel`, whichever comes first. A cancel closes the portal's request. `Err` when the portal
 /// couldn't be asked (no portal, no FileChooser).
 // pc: apps/photocraft/src/portal_save.rs:310 save_file, :266 close_request, :333 NameOwnerChanged
-fn save_file(conn: &zbus::blocking::Connection, req: &SaveRequest, cancel: &Cancel) -> Result<Decision, String> {
+fn save_file(conn: &zbus::blocking::Connection, req: &SaveRequest, cancel: &Cancel) -> Result<Decision, &'static str> {
     use futures_lite::StreamExt;
     use futures_lite::future::{block_on, or};
     use zbus::blocking::Proxy;
@@ -219,27 +358,27 @@ fn save_file(conn: &zbus::blocking::Connection, req: &SaveRequest, cancel: &Canc
         Cancelled,
     }
 
-    let text = |e: zbus::Error| e.to_string();
     let unique = conn.unique_name().ok_or("Portal connection has no unique name")?.as_str().trim_start_matches(':').replace('.', "_");
     static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    // random/source: allow(the token only has to be unique on this bus connection)
     let token = format!("craft_dialogs_save_{}_{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed));
     let path = format!("/org/freedesktop/portal/desktop/request/{unique}/{token}");
     // Listen before asking, so a quick answer isn't missed: to the request's answer, and to the
     // portal leaving the bus, after which no answer comes.
-    let request = Proxy::new(conn, PORTAL, path.as_str(), "org.freedesktop.portal.Request").map_err(text)?;
-    let replies = block_on(request.inner().receive_signal("Response")).map_err(text)?;
-    let bus = Proxy::new(conn, "org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus").map_err(text)?;
-    let mut owners = block_on(bus.inner().receive_signal_with_args("NameOwnerChanged", &[(0, PORTAL)])).map_err(text)?;
-    let chooser = Proxy::new(conn, PORTAL, "/org/freedesktop/portal/desktop", "org.freedesktop.portal.FileChooser").map_err(text)?;
+    let request = Proxy::new(conn, PORTAL, path.as_str(), "org.freedesktop.portal.Request").map_err(bus_failure)?;
+    let replies = block_on(request.inner().receive_signal("Response")).map_err(bus_failure)?;
+    let bus = Proxy::new(conn, "org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus").map_err(bus_failure)?;
+    let mut owners = block_on(bus.inner().receive_signal_with_args("NameOwnerChanged", &[(0, PORTAL)])).map_err(bus_failure)?;
+    let chooser = Proxy::new(conn, PORTAL, "/org/freedesktop/portal/desktop", "org.freedesktop.portal.FileChooser").map_err(bus_failure)?;
     let started = Instant::now();
-    let handle: OwnedObjectPath = chooser.call("SaveFile", &(req.parent.as_str(), "Save As", options(req, &token))).map_err(text)?;
+    let handle: OwnedObjectPath = chooser.call("SaveFile", &(req.parent.as_str(), "Save As", options(req, &token))).map_err(bus_failure)?;
     // A portal older than 0.9 ignores `handle_token` and answers on a request path of its own,
     // which it returns: listen there instead, as the Request documentation asks.
     let (request, mut replies) = if handle.as_str() == path {
         (request, replies)
     } else {
-        let request = Proxy::new(conn, PORTAL, handle.as_str(), "org.freedesktop.portal.Request").map_err(text)?;
-        let replies = block_on(request.inner().receive_signal("Response")).map_err(text)?;
+        let request = Proxy::new(conn, PORTAL, handle.as_str(), "org.freedesktop.portal.Request").map_err(bus_failure)?;
+        let replies = block_on(request.inner().receive_signal("Response")).map_err(bus_failure)?;
         (request, replies)
     };
     let event = block_on(or(
@@ -265,7 +404,7 @@ fn save_file(conn: &zbus::blocking::Connection, req: &SaveRequest, cancel: &Canc
     // Without a response there is no code: the cancel and backend flags decide.
     Ok(match event {
         Event::Reply(Some(reply)) => {
-            let (code, results): (u32, HashMap<String, OwnedValue>) = reply.body().deserialize().map_err(text)?;
+            let (code, results): (u32, HashMap<String, OwnedValue>) = reply.body().deserialize().map_err(bus_failure)?;
             classify(code, elapsed, cancel.is_cancelled(), false, &results)
         }
         Event::Reply(None) | Event::Gone => classify(0, elapsed, cancel.is_cancelled(), true, &nothing),
@@ -280,7 +419,7 @@ fn save_file(conn: &zbus::blocking::Connection, req: &SaveRequest, cancel: &Canc
 /// A filter as the portal takes it: its label and one `*.ext` glob per pattern (the case-insensitive
 /// patterns [`Filter`] gives rfd).
 fn wire(filter: &Filter) -> (String, Vec<(u32, String)>) {
-    (filter.name.clone(), filter.patterns().iter().map(|p| (0u32, format!("*.{p}"))).collect())
+    (filter.name.clone(), filter.patterns().iter().map(|p| (0u32, if p == "*" { p.clone() } else { format!("*.{p}") })).collect())
 }
 
 /// The `SaveFile` options for `req`.
@@ -346,39 +485,34 @@ fn file_uri_path(uri: &str) -> Option<PathBuf> {
 }
 
 /// Whether a Save answer with no file type picked leaves the format open: several types were
-/// offered and the typed name's extension is none of theirs.
+/// offered and the typed name ends with none of their extensions (`tar.gz` whole).
 // pc: apps/wordcraft/src/portal_save.rs:446 is_ambiguous_filter
 fn is_ambiguous(filters: &[Filter], path: &Path) -> bool {
-    let listed = path
-        .extension()
-        .and_then(|e| e.to_str())
-        .map(normal)
-        .is_some_and(|ext| filters.iter().any(|f| f.extensions.iter().any(|e| normal(e) == ext)));
+    let name = path.file_name().map(|n| n.to_string_lossy()).unwrap_or_default();
+    let listed = filters.iter().any(|f| f.extensions.iter().any(|e| ends_with_extension(&name, e)));
     filters.len() > 1 && !listed
 }
 
 /// Save on Linux and the BSDs: the portal's dialog, answering the typed path and the index of the
-/// file type picked (into `req.filters`); the service settles the name from them. A portal that
-/// can't be reached or can't show the dialog answers [`SaveOutcome::UseRfd`]; an answer whose file
-/// type nothing tells answers [`SaveOutcome::Unavailable`], never a guess.
+/// file type picked (into `req.filters`); the service settles the name from them.
+/// When the request hid a suffix under the picked-type hint, an unchanged name also comes with its
+/// settled path.
+/// An unreachable portal or one that can't show the dialog returns [`SaveOutcome::UseRfd`].
+/// A reply with no usable type and no unambiguous name returns [`SaveOutcome::Ambiguous`].
 // pc: apps/photocraft/src/portal_save.rs:174 save_as, services.rs:244-280; apps/wordcraft/src/portal_save.rs:471 save_as
 pub(crate) fn save_as(req: SaveRequest, cancel: &Cancel) -> SaveOutcome {
     let conn = match zbus::blocking::connection::Builder::session().and_then(|b| b.build()) {
         Ok(conn) => conn,
-        Err(e) => return SaveOutcome::UseRfd(e.to_string()),
+        Err(e) => return SaveOutcome::UseRfd(format!("could not connect to the session bus ({})", bus_failure(e))),
     };
     let saved = match save_file(&conn, &req, cancel) {
         Ok(Decision::Saved(saved)) => saved,
         Ok(Decision::Cancelled) => return SaveOutcome::Cancelled,
         Ok(Decision::Retry) => return SaveOutcome::UseRfd(CLOSED_AT_ONCE.into()),
-        Ok(Decision::Unavailable(why)) | Err(why) => return SaveOutcome::UseRfd(why),
+        Ok(Decision::Unavailable(why)) => return SaveOutcome::UseRfd(why),
+        Err(why) => return SaveOutcome::UseRfd(why.into()),
     };
-    let picked = saved.filter.as_deref().and_then(|label| req.filters.iter().position(|f| f.name == label));
-    // With one type offered the service takes that one; with several, the typed extension must name one.
-    if picked.is_none() && is_ambiguous(&req.filters, &saved.path) {
-        return SaveOutcome::Unavailable(AMBIGUOUS.into());
-    }
-    SaveOutcome::Saved(saved.path, picked)
+    req.answer(saved)
 }
 
 #[cfg(test)]

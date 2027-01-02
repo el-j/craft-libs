@@ -5,7 +5,7 @@ use super::presets::{
     BackgroundContents, ColorMode, DocumentOptions, MAX_NAME, MAX_SAVED, Orientation, PIXEL_ASPECTS, RESOLUTION_UNITS, SIZE_UNITS, SQUARE_PIXELS,
 };
 use super::settings::{DetailsCx, DocumentSettings, RasterMemory};
-use super::{BACKGROUND_COLOR_KEY, NewDocumentWords, Read, Session, background_rgb, depth_label, mode_label};
+use super::{BACKGROUND_COLOR_KEY, DocumentTabs, NewDocumentWords, Read, Session, background_rgb, depth_label, mode_label};
 use crate::buttons::{Button, IconButton};
 use crate::choice::{Checkbox, Segmented, Swatch};
 use crate::contract::{Bind, Entry, FieldLayout, Gap, MemoProps, Props as _, Show as _, ShowContainer as _, Sizing, Validity, clicked};
@@ -122,12 +122,18 @@ pub(super) fn show<S: DocumentSettings>(
             if std::mem::take(&mut session.focus_name) {
                 focus::request(ui.ctx(), FocusTarget::Id(shown.response.id));
             }
-            let title = words.save_preset_title.clone();
-            let save = IconButton::new(IconId::new("square_plus")).label(title.clone()).tooltip(title).id_salt("save-preset").show(ui);
-            if clicked(&save) {
-                session.naming = Some(proposed_name(read));
-                session.name_tried = false;
-                session.focus_preset_name = true;
+            // Saved presets live on the Saved tab, so only the dialog that shows it offers to save one.
+            if read.tabs == DocumentTabs::RecentPresetsSaved {
+                let title = words.save_preset_title.clone();
+                let save = IconButton::new(IconId::new("save")).label(title.clone()).tooltip(title).id_salt("save-preset").show(ui);
+                if session.focus_save_icon {
+                    session.focus_save_icon = !focus::request(ui.ctx(), FocusTarget::Id(save.response.id));
+                }
+                if clicked(&save) {
+                    session.naming = Some(proposed_name(read));
+                    session.name_tried = false;
+                    session.focus_preset_name = true;
+                }
             }
         });
         S::details(ui, values, &mut cx);
@@ -211,7 +217,6 @@ fn raster_rows(ui: &mut Ui, values: &mut DocumentOptions, memory: &mut RasterMem
                     .range(range)
                     .codec(NumberCodec::new(units.reader(Some(kind)), *kind.decimals().end()))
                     .step(kind.step())
-                    .sizing(Sizing::Content)
                     .show(ui);
                 apply_number(memory, &shown.edit.events, |size, value| size.set_height(value));
                 return;
@@ -229,8 +234,8 @@ fn raster_rows(ui: &mut Ui, values: &mut DocumentOptions, memory: &mut RasterMem
         });
     };
     dimension(ui, memory, Side::Width);
-    // Height, Orientation and Artboards share a row, each under its caption; the compact height field lines up with
-    // the width's number. Orientation's two icons take the largest share, so they stay side by side.
+    // Height, Orientation and Artboards share a row, each under its caption; the height field is one number cell
+    // wide, as the width's number above it. Orientation's two icons take the largest share, so they stay side by side.
     const HEIGHT_ROW: [ColumnWidth; 3] = [ColumnWidth::fill(1.0), ColumnWidth::fill(1.4), ColumnWidth::fill(1.0)];
     Grid::new(&HEIGHT_ROW).fill().show(ui, |ui, _| {
         dimension(ui, memory, Side::Height);
@@ -243,6 +248,7 @@ fn raster_rows(ui: &mut Ui, values: &mut DocumentOptions, memory: &mut RasterMem
                     values.take_linked(&memory.size);
                     let PixelSize { width, height, .. } = values.size;
                     values.size = PixelSize::new(height, width);
+                    values.paper = values.paper.map(|[width, height]| [height, width]);
                     memory.size = values.linked(units.points_per_inch());
                 }
                 keep_selection = true;
@@ -276,8 +282,9 @@ fn raster_rows(ui: &mut Ui, values: &mut DocumentOptions, memory: &mut RasterMem
     });
     values.take_linked(&memory.size);
 
-    // The mode's names are longer than the depths'.
-    const MODE_AND_DEPTH: [ColumnWidth; 2] = [ColumnWidth::fill(2.0), ColumnWidth::fill(1.0)];
+    // The mode's names are longer than the depths'. Background Contents shares the columns: its list as wide as Color
+    // Mode, its swatch under Depth.
+    const MODE_AND_DEPTH: [ColumnWidth; 2] = [ColumnWidth::fill(4.0), ColumnWidth::fill(3.0)];
     Grid::new(&MODE_AND_DEPTH).fill().show(ui, |ui, _| {
         Field::new(words.color_mode.clone()).layout(FieldLayout::Above).id_salt("mode").show(ui, |ui, _| {
             let shown = Select::new(words.color_mode.clone(), Bind::given(values.color_mode), &modes).sizing(Sizing::FillWidth).show(ui);
@@ -297,7 +304,7 @@ fn raster_rows(ui: &mut Ui, values: &mut DocumentOptions, memory: &mut RasterMem
         });
     });
     Field::new(words.background.clone()).layout(FieldLayout::Above).id_salt("background").show(ui, |ui, _| {
-        Row::new().show(ui, |ui, _| {
+        Grid::new(&MODE_AND_DEPTH).fill().show(ui, |ui, _| {
             let kind = BackgroundKind::of(values.background);
             let shown = Select::new(words.background.clone(), Bind::given(kind), &backgrounds).sizing(Sizing::FillWidth).show(ui);
             match shown.value().cloned() {
@@ -310,10 +317,13 @@ fn raster_rows(ui: &mut Ui, values: &mut DocumentOptions, memory: &mut RasterMem
             }
             // A transparent background shows as a clear well over the checkerboard.
             let color = background_rgb(values.background, setup.background).map_or(Srgba::new(0.0, 0.0, 0.0, 0.0), Srgba::from_rgb_array);
-            // A click asks for a colour again, also while the choice is Custom.
-            if Swatch::new(words.custom_swatch.clone(), color).id_salt("choose").show(ui).clicked {
-                ask_color = true;
-            }
+            // A click asks for a colour again, also while the choice is Custom. The row keeps the well square at the
+            // start of its column.
+            Row::new().show(ui, |ui, _| {
+                if Swatch::new(words.custom_swatch.clone(), color).id_salt("choose").show(ui).clicked {
+                    ask_color = true;
+                }
+            });
         });
     });
     // Color Profile and Pixel Aspect Ratio stand under Advanced Options, open by default; collapsing it keeps their values.
@@ -434,9 +444,9 @@ fn pixel_aspect_label<'w>(words: &'w NewDocumentWords, id: &str) -> &'w Label {
     }
 }
 
-/// The Save Document Preset pane in place of the details: its header, the name (the proposed one selected, so typing
-/// replaces it) and Save Preset and Cancel. Enter in the name saves the preset and never creates the document; Cancel
-/// goes back to the details.
+/// Shows the Save Document Preset pane in place of the details and selects the proposed name. Enter in the name
+/// field saves the preset and never creates the document. Activating Cancel or pressing Escape on a pane control
+/// returns to the details and focuses the save icon.
 fn save_pane<S: DocumentSettings>(ui: &mut Ui, session: &mut Session<S>, read: &Read<'_, S>, right: &mut Right) {
     let words = read.words;
     let cancel = Env::of(ui).words::<CommonWords>().cancel.clone();
@@ -445,37 +455,47 @@ fn save_pane<S: DocumentSettings>(ui: &mut Ui, session: &mut Session<S>, read: &
     let refusals = RefusalWords { taken: &read.library_words.name_taken, invalid: &read.library_words.name_invalid, full: &read.words.too_many };
     let inputs = (read.library.names(), tried, refusals);
     Text::new(words.save_preset_title.clone()).role(TypeRole::Label).shade(Shade::Muted).show(ui);
-    Field::new(words.preset_name.clone()).id_salt("preset-name").show(ui, |ui, _| {
-        let shown = TextField::new(
-            words.preset_name.clone(),
-            Bind::given(name.clone()).check_with(&inputs, |(names, tried, refusals), typed| match refusal(names, typed) {
-                Some(refused) if *tried => Validity::Error(Message::new(refusals.message(&refused))),
-                _ => Validity::Ok,
-            }),
-        )
-        .limit(MAX_NAME)
-        .select_on_focus()
-        .submits()
-        .show(ui);
-        if let Some(typed) = shown.value().cloned() {
-            session.naming = Some(typed);
-            session.name_tried = false;
-        }
-        if shown.submitted {
-            right.save = true;
-        }
-        if session.focus_preset_name {
-            focus::request(ui.ctx(), FocusTarget::Id(shown.response.id));
-        }
-    });
+    let name_stop = Field::new(words.preset_name.clone())
+        .id_salt("preset-name")
+        .show(ui, |ui, _| {
+            let shown = TextField::new(
+                words.preset_name.clone(),
+                Bind::given(name.clone()).check_with(&inputs, |(names, tried, refusals), typed| match refusal(names, typed) {
+                    Some(refused) if *tried => Validity::Error(Message::new(refusals.message(&refused))),
+                    _ => Validity::Ok,
+                }),
+            )
+            .limit(MAX_NAME)
+            .select_on_focus()
+            .submits()
+            .show(ui);
+            if let Some(typed) = shown.value().cloned() {
+                session.naming = Some(typed);
+                session.name_tried = false;
+            }
+            if shown.submitted {
+                right.save = true;
+            }
+            if session.focus_preset_name {
+                focus::request(ui.ctx(), FocusTarget::Id(shown.response.id));
+            }
+            (shown.response.id, shown.escaped)
+        })
+        .inner;
     session.focus_preset_name = false;
-    Row::new().show(ui, |ui, _| {
-        if clicked(&Button::new(words.save_preset.clone()).id_salt("save").show(ui)) {
+    Row::new().show(ui, |ui, cx| {
+        let save = Button::new(words.save_preset.clone()).id_salt("save").show(ui);
+        if clicked(&save) {
             right.save = true;
         }
-        if clicked(&Button::new(cancel.clone()).id_salt("cancel-save").show(ui)) {
+        let cancel = Button::new(cancel.clone()).id_salt("cancel-save").show(ui);
+        let pane_owns_escape = name_stop.is_some_and(|(id, escaped)| escaped || focus::is_focused(ui.ctx(), id))
+            || focus::is_focused(ui.ctx(), save.response.id)
+            || focus::is_focused(ui.ctx(), cancel.response.id);
+        if (pane_owns_escape && cx.take_cancel()) || clicked(&cancel) {
             session.naming = None;
             session.name_tried = false;
+            session.focus_save_icon = true;
         }
     });
 }

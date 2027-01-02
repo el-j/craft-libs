@@ -26,6 +26,27 @@ fn rle_row(out: &mut Vec<u8>, row: &[u8]) {
     }
 }
 
+/// A file of a red and a green pixel, with a plane for each color.
+pub fn color_planes() -> Vec<u8> {
+    let mut b = header(8, 3, 2, 1, 2);
+    for row in [&[255, 0][..], &[0, 255][..], &[0, 0][..]] {
+        rle_row(&mut b, row);
+    }
+    b
+}
+
+/// A file of a red and a green pixel, with a palette of 256 colors after them.
+pub fn palette_of_256() -> Vec<u8> {
+    let mut b = header(8, 1, 2, 1, 2);
+    rle_row(&mut b, &[1, 2]);
+    b.push(0x0c);
+    let mut palette = vec![0; 256 * 3];
+    palette[3..6].copy_from_slice(&[255, 0, 0]);
+    palette[6..9].copy_from_slice(&[0, 255, 0]);
+    b.extend(palette);
+    b
+}
+
 #[test]
 fn pcx_is_readable_but_not_writable() {
     assert_eq!(from_extension("archive.PCX"), Some(Format::Pcx));
@@ -36,10 +57,7 @@ fn pcx_is_readable_but_not_writable() {
 
 #[test]
 fn decodes_three_plane_rgb_and_keeps_dpi() {
-    let mut b = header(8, 3, 2, 1, 2);
-    for row in [&[255, 0][..], &[0, 255][..], &[0, 0][..]] {
-        rle_row(&mut b, row);
-    }
+    let b = color_planes();
     assert_eq!(detect(&b), Some(Format::Pcx));
     let im = decode(&b).unwrap();
     assert_eq!(im.layout(), ChannelLayout::Rgb);
@@ -51,14 +69,7 @@ fn decodes_three_plane_rgb_and_keeps_dpi() {
 
 #[test]
 fn decodes_256_colour_vga_palette() {
-    let mut b = header(8, 1, 2, 1, 2);
-    rle_row(&mut b, &[1, 2]);
-    b.push(0x0c);
-    let mut palette = vec![0; 256 * 3];
-    palette[3..6].copy_from_slice(&[255, 0, 0]);
-    palette[6..9].copy_from_slice(&[0, 255, 0]);
-    b.extend(palette);
-    assert_eq!(decode(&b).unwrap().data(), &[255, 0, 0, 0, 255, 0]);
+    assert_eq!(decode(&palette_of_256()).unwrap().data(), &[255, 0, 0, 0, 255, 0]);
 }
 
 #[test]
@@ -135,4 +146,120 @@ fn decodes_four_plane_runs_across_planes() {
     b[16 + 15 * 3..16 + 16 * 3].copy_from_slice(&[255, 255, 0]);
     b.extend([0xc8, 0xff]);
     assert_eq!(decode(&b).unwrap().data(), &[255, 255, 0, 255, 255, 0]);
+}
+
+// Original synthetic fixtures. PCX header and palette structure:
+// ZSoft PCX File Format Technical Reference Manual, Revision 5.
+// https://techheap.packetizer.com/compression/graphics/pcxfmt.html
+//
+// Exercise the decoder's existing support for palette-info 2
+// grayscale images without a VGA palette footer.
+
+fn grayscale_without_palette(width: u16, height: u16, marker_collision: bool) -> (Vec<u8>, Vec<u8>) {
+    let mut bytes = header(8, 1, width, height, width);
+
+    bytes[68..70].copy_from_slice(&2u16.to_le_bytes());
+
+    let count = usize::from(width) * usize::from(height);
+
+    // Every sample is below 0xc0, so its literal RLE
+    // representation occupies exactly one byte.
+    let mut samples: Vec<u8> = (0..count).map(|i| (i % 128) as u8).collect();
+
+    let marker_position = count - 769;
+
+    samples[marker_position] = if marker_collision { 0x0c } else { 0x0d };
+
+    for row in samples.chunks_exact(usize::from(width)) {
+        rle_row(&mut bytes, row);
+    }
+
+    assert_eq!(bytes.len(), 128 + count);
+
+    let expected = samples.into_iter().flat_map(|g| [g, g, g]).collect();
+
+    (bytes, expected)
+}
+
+#[test]
+fn grayscale_raster_byte_is_not_a_vga_palette_marker() {
+    let (bytes, expected) = grayscale_without_palette(32, 32, true);
+
+    assert_eq!(bytes[bytes.len() - 769], 0x0c);
+
+    let image = decode(&bytes).unwrap();
+
+    assert_eq!(image.dimensions(), (32, 32));
+    assert_eq!(image.layout(), ChannelLayout::Rgb);
+    assert_eq!(image.data(), expected.as_slice());
+}
+
+#[test]
+fn grayscale_false_palette_preserves_complete_scanlines() {
+    let (bytes, expected) = grayscale_without_palette(2, 385, true);
+
+    assert_eq!(bytes[bytes.len() - 769], 0x0c);
+
+    let image = decode(&bytes).unwrap();
+
+    assert_eq!(image.dimensions(), (2, 385));
+    assert_eq!(image.data(), expected.as_slice());
+}
+
+#[test]
+fn grayscale_without_palette_decodes_without_marker_collision() {
+    for (width, height) in [(32, 32), (2, 385)] {
+        let (bytes, expected) = grayscale_without_palette(width, height, false);
+
+        let image = decode(&bytes).unwrap();
+
+        assert_eq!(image.data(), expected.as_slice());
+    }
+}
+
+#[test]
+fn grayscale_with_a_genuine_vga_palette_uses_the_palette() {
+    let mut bytes = header(8, 1, 2, 1, 2);
+
+    bytes[68..70].copy_from_slice(&2u16.to_le_bytes());
+
+    rle_row(&mut bytes, &[12, 42]);
+
+    bytes.push(0x0c);
+
+    let mut palette = vec![0u8; 768];
+
+    palette[12 * 3..13 * 3].copy_from_slice(&[80; 3]);
+    palette[42 * 3..43 * 3].copy_from_slice(&[170; 3]);
+
+    bytes.extend(palette);
+
+    let image = decode(&bytes).unwrap();
+
+    assert_eq!(image.data(), &[80, 80, 80, 170, 170, 170]);
+}
+
+#[test]
+fn grayscale_palette_collision_requires_exact_raster_end() {
+    let (mut bytes, _) = grayscale_without_palette(32, 32, true);
+
+    // Shift the apparent marker by one byte and leave
+    // trailing data after the complete grayscale raster.
+    bytes.push(0);
+
+    let marker = bytes.len() - 769;
+    bytes[marker] = 0x0c;
+
+    assert!(matches!(decode_as(Format::Pcx, &bytes), Err(CodecError::Malformed { .. })));
+}
+
+#[test]
+fn indexed_raster_cannot_use_grayscale_fallback() {
+    let (mut bytes, _) = grayscale_without_palette(32, 32, true);
+
+    // The same bytes must not invoke the palette-free
+    // compatibility path for a colour-indexed image.
+    bytes[68..70].copy_from_slice(&1u16.to_le_bytes());
+
+    assert!(matches!(decode_as(Format::Pcx, &bytes), Err(CodecError::Malformed { .. })));
 }

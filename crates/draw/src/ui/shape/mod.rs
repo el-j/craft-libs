@@ -15,6 +15,7 @@ pub(crate) mod bar;
 pub(crate) mod gear;
 pub(crate) mod mode_select;
 pub(crate) mod panel;
+pub(crate) mod star_gear;
 #[cfg(feature = "suite")]
 pub(crate) mod stories;
 pub(crate) mod stroke_cells;
@@ -25,6 +26,7 @@ pub use bar::{ShapeBar, ShapeBarOutput};
 pub use gear::{BoxConstraintsOutput, BoxConstraintsPopover};
 pub use mode_select::VectorModeSelect;
 pub use panel::{ChipSetup, ShapePaint, ShapePanel, ShapePanelOutput};
+pub use star_gear::{STAR_PATH_OPTIONS_COLOR_KEY, StarGearOptions, StarGearOutput, StarGearPopover};
 pub use stroke_cells::{StrokeCells, StrokeCellsOutput};
 pub use words::ShapeWords;
 
@@ -61,8 +63,10 @@ pub struct Arrowheads {
 }
 
 impl Arrowheads {
-    /// The range of the width and length fields, in document pixels (production and engine units).
-    pub const ARROW_SIZE: RangeInclusive<f64> = 1.0..=4096.0;
+    /// The range of the width field, in document pixels (production and engine units).
+    pub const ARROW_WIDTH: RangeInclusive<f64> = 0.1..=10_000.0;
+    /// The range of the length field, in document pixels (production and engine units).
+    pub const ARROW_LENGTH: RangeInclusive<f64> = 0.1..=50_000.0;
     /// The range of the concavity field, in whole percent.
     pub const ARROW_CONCAVITY: RangeInclusive<f64> = -50.0..=50.0;
 
@@ -81,8 +85,13 @@ impl Default for Arrowheads {
 
 /// The range of a radius field, in document pixels.
 pub const RADIUS_RANGE: RangeInclusive<f64> = 0.0..=150_000.0;
-/// The range of a line weight field, in document pixels.
-pub const LINE_WEIGHT_RANGE: RangeInclusive<f64> = 1.0..=10_000.0;
+/// The range of a line weight field, in document pixels: the options bar's and the Shape panel's. A weight of 0 is a
+/// line only its stroke shows.
+pub const LINE_WEIGHT_RANGE: RangeInclusive<f64> = 0.0..=1000.0;
+/// The points the Star tool's options bar takes for its next star: whole numbers 3 to 20 (Photoshop's options bar,
+/// photocraft#16867). The bar's range only: the Create Star dialog a click opens takes any count in
+/// [`SIDES`](crate::geometry::shape::SIDES) (3 to 100).
+pub const STAR_POINTS_RANGE: RangeInclusive<f64> = 3.0..=20.0;
 
 /// The selected shape layer's live shape, as the Shape section shows it: plain data the app
 /// converts to and from its document. Sizes in document pixels.
@@ -272,7 +281,8 @@ impl ShapeChange {
 }
 
 /// The Shape tools' persisted options-bar values (Fill on, the Rectangle's and the Triangle's radius, sides, star
-/// ratio, weight, stroke width, the Rectangle's gear); the paints are the app's foreground and background.
+/// ratio, weight, stroke width, the Rectangle's and the Triangle's gears); the paints are the app's foreground and
+/// background.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 #[non_exhaustive]
@@ -296,11 +306,13 @@ pub struct ShapeToolSettings {
     pub arrowheads: Arrowheads,
     /// The Rectangle's gear ([`BoxConstraintsPopover`]).
     pub rect_box: BoxConstraints,
+    /// The Triangle's gear, its own value.
+    pub triangle_box: BoxConstraints,
 }
 
 impl Default for ShapeToolSettings {
     /// Fill on, square corners (Rectangle and Triangle), 5 sides, a star ratio of 0.5 (production's Star), weight 3, no stroke, no
-    /// arrowheads, an unconstrained Rectangle.
+    /// arrowheads, an unconstrained Rectangle and Triangle.
     fn default() -> Self {
         ShapeToolSettings {
             fill_on: true,
@@ -312,18 +324,20 @@ impl Default for ShapeToolSettings {
             stroke_width: 0.0,
             arrowheads: Arrowheads::default(),
             rect_box: BoxConstraints::default(),
+            triangle_box: BoxConstraints::default(),
         }
     }
 }
 
 impl ShapeToolSettings {
-    /// The drag options of `kind` with these values; the gear's constraints apply to the Rectangle only, and a
-    /// Triangle takes its own corner radius.
+    /// The drag options of `kind` with these values; the Rectangle and the Triangle take their own gear's constraints,
+    /// the other kinds none, and a Triangle takes its own corner radius.
     pub fn drag_options(&self, kind: ShapeKind) -> ShapeDragOptions {
         let radius = if kind == ShapeKind::Triangle { self.triangle_corner_radius } else { self.corner_radius };
         let options = ShapeDragOptions::new(kind).corner_radius(radius).sides(self.sides).star_ratio(self.star_ratio).line_weight(self.line_weight);
         match kind {
             ShapeKind::Rectangle => options.constraints(self.rect_box),
+            ShapeKind::Triangle => options.constraints(self.triangle_box),
             _ => options,
         }
     }

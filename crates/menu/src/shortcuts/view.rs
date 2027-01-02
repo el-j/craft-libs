@@ -6,7 +6,7 @@
 
 mod bars;
 mod detail;
-mod header;
+pub(super) mod header;
 pub(crate) mod lists;
 #[cfg(feature = "suite")]
 pub(crate) mod stories;
@@ -19,19 +19,19 @@ use craft_behavior::{ColumnWidth, DisplayOrder, ItemSource, SelectionChange};
 use craft_keymap::chord::Platform;
 use craft_theme::variant::Tone;
 use craft_ui::buttons::Link;
-use craft_ui::contract::{BodyCx, CollectionEvent, Props as _, Scroll, Show as _, ShowCollection as _, ShowContainer as _, clicked};
+use craft_ui::contract::{BodyCx, CollectionEvent, LeastWidth, Props as _, Scroll, Show as _, ShowCollection as _, ShowContainer as _, clicked};
 use craft_ui::display::Icon;
 use craft_ui::layout_components::{Grid, Row, Stack};
-use craft_ui::primitives::IconSpec;
+use craft_ui::primitives::{IconSpec, Wrap};
 use craft_ui::runtime::env::Label;
 use craft_ui::runtime::motion::Animate as _;
-use craft_ui::tabs::{Tab, TabKind, TabStrip};
+use craft_ui::tabs::{DialogTabLook, Tab, TabStrip};
 use egui::Ui;
 
 use crate::shortcuts::rows::AreaId;
-use crate::shortcuts::state::{DialogState, Env};
+use crate::shortcuts::state::{DialogState, Env, Target};
 use crate::shortcuts::words::around_chord;
-use crate::shortcuts::{Layout, keyboard, review, sets};
+use crate::shortcuts::{KeyboardPlace, Layout, keyboard, review, sets};
 
 /// The table's share of the width beside the detail pane.
 const TABLE_SHARE: f32 = 0.62;
@@ -41,6 +41,11 @@ const PANES: [ColumnWidth; 2] = [ColumnWidth::fill(TABLE_SHARE), ColumnWidth::fi
 
 /// One frame of the dialog body.
 pub(crate) fn body(ui: &mut Ui, cx: &mut BodyCx<'_>, env: &mut Env<'_>, state: &mut DialogState) {
+    if !env.options.editable || env.sets.is_none() || env.options.layout == Layout::CommandLists {
+        // Drop unavailable forms so they cannot take Escape.
+        state.set_form = None;
+    }
+    state.check_set_targets(env);
     let now = cx.now();
     state.tick(env, now);
     if let Some(at) = state.wake() {
@@ -58,16 +63,30 @@ pub(crate) fn body(ui: &mut Ui, cx: &mut BodyCx<'_>, env: &mut Env<'_>, state: &
         }
         return;
     }
-    if env.options.layout == Layout::CommandLists {
-        lists::show(ui, cx, env, state);
-        // The Reset All prompt and the messages are the bars'.
-        bars::show(ui, cx, env, state);
-        return;
+    // One column that shares the body's height: the part that fills takes what the rows and bars under it leave, so a
+    // bar that appears (the Delete Set question, a message) pushes the table up instead of running under the footer.
+    // The dialog's body itself gives a filling child all the room left below it.
+    // The least width, the dialog's own, has the dialog lay the column out across the width it shows at: its buttons
+    // can make it wider than the column, and the table would keep the width of its headings.
+    let lists = env.options.layout == Layout::CommandLists;
+    Stack::new().fill().least_width(LeastWidth::Dialog).show(ui, |ui, cx| column(ui, cx, now, env, state));
+    if !lists {
+        // The request outlives every run of the table's body in this frame; the frame's last line spends it.
+        state.reveal = false;
     }
-    sets::show(ui, env, state);
+}
+
+/// The Keyboard Shortcuts page: the table and its controls, the command lists, or the import review, with bars below.
+fn column(ui: &mut Ui, cx: &mut BodyCx<'_>, now: f64, env: &mut Env<'_>, state: &mut DialogState) {
+    let lists = env.options.layout == Layout::CommandLists;
+    if !lists {
+        sets::show(ui, env, state);
+    }
     if state.review.is_some() {
         // The review takes the header's room too: a short window keeps the review's buttons in view.
         Stack::new().fill().scroll(Scroll::vertical()).show(ui, |ui, cx| review::show(ui, cx, env, state));
+    } else if lists {
+        lists::show(ui, cx, env, state);
     } else {
         if let Some(draw) = env.under_sets.as_deref_mut() {
             draw(ui);
@@ -77,17 +96,21 @@ pub(crate) fn body(ui: &mut Ui, cx: &mut BodyCx<'_>, env: &mut Env<'_>, state: &
         Stack::new().fill().enabled(idle).show(ui, |ui, cx| middle(ui, cx, now, env, state));
     }
     bars::show(ui, cx, env, state);
-    // The request outlives every run of the table's body in this frame; the frame's last line spends it.
-    state.reveal = false;
 }
 
-/// The table beside the detail pane, with the keyboard pane under both while it is on.
+/// The table beside the detail pane, with the keyboard pane under both, or over them with
+/// [`KeyboardPlace::Above`], while it is on.
 fn middle(ui: &mut Ui, cx: &mut BodyCx<'_>, now: f64, env: &mut Env<'_>, state: &mut DialogState) {
+    let keys = env.options.keyboard && !state.keyboard.hidden;
+    let above = env.options.keyboard_place == KeyboardPlace::Above;
+    if keys && above {
+        keyboard::show(ui, cx, env, state);
+    }
     Grid::new(&PANES).fill().show(ui, |ui, _| {
         Stack::new().fill().show(ui, |ui, _| table::show(ui, now, env, state));
         Stack::new().fill().show(ui, |ui, cx| detail::show(ui, cx, now, env, state));
     });
-    if env.options.keyboard && !state.keyboard.hidden {
+    if keys && !above {
         keyboard::show(ui, cx, env, state);
     }
 }
@@ -117,11 +140,11 @@ impl ItemSource<usize> for Titles<'_> {}
 
 /// A strip of text tabs named `name`, keyed by `id`, over `titles` with `shown` selected; the tab picked this pass.
 pub(super) fn tab_strip(ui: &mut Ui, id: &'static str, name: impl Into<Label>, titles: &[String], shown: usize) -> Option<usize> {
-    let strip = TabStrip::new(name)
-        .id_salt(id)
-        .kind(TabKind::Text)
-        .shown(shown)
-        .show_items(ui, &Titles(titles), &mut |key, _| Tab::new(titles[*key].clone()).id_salt(("tab", *key)));
+    let strip = TabStrip::new(name).id_salt(id).kind(craft_ui::runtime::env::Env::of(ui).get::<DialogTabLook>().kind()).shown(shown).show_items(
+        ui,
+        &Titles(titles),
+        &mut |key, _| Tab::new(titles[*key].clone()).id_salt(("tab", *key)),
+    );
     strip.picked.or_else(|| {
         strip.response.events.into_iter().find_map(|event| match event {
             CollectionEvent::Selection { change: SelectionChange::Set(keys), .. } => keys.last().copied(),
@@ -164,6 +187,7 @@ fn app_tabs(ui: &mut Ui, env: &mut Env<'_>, state: &mut DialogState) -> Option<u
 pub(crate) fn area_key(id: &AreaId) -> String {
     match id {
         AreaId::All => "all".into(),
+        AreaId::Application => "application".into(),
         AreaId::Menu(m) => format!("menu.{m}"),
         AreaId::Tools => "tools".into(),
         AreaId::Panel(p) => format!("panel.{p}"),
@@ -182,6 +206,9 @@ pub(super) fn recording_text(env: &Env<'_>, state: &DialogState) -> String {
     {
         return pending.chord.clone();
     }
+    if let Some(recording) = state.recording.as_ref().filter(|recording| matches!(recording.target, Target::ClickCell { .. })) {
+        return if recording.too_many { words.up_to_three_inputs.as_str().to_owned() } else { words.press_a_button.as_str().to_owned() };
+    }
     match waiting {
         Some((trigger, _)) => {
             let platform: Platform = env.keymap.platform();
@@ -197,7 +224,7 @@ pub(super) fn warn_link(ui: &mut Ui, text: String, salt: &'static str, n: usize)
     let mut followed = false;
     Row::new().show(ui, |ui, _| {
         Icon::new(IconSpec::svg(IconId::new("warning"))).tone(Tone::Warn).show(ui);
-        followed = clicked(&Link::new(text.clone()).tone(Tone::Warn).id_salt((salt, n)).show(ui));
+        followed = clicked(&Link::new(text.clone()).tone(Tone::Warn).wrap(Wrap::Wrap).id_salt((salt, n)).show(ui));
     });
     followed
 }

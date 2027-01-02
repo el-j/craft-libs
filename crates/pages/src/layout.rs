@@ -248,7 +248,8 @@ impl PagedLayout {
     /// [`white_space_pad`](PageSpacing::white_space_pad) shows, a [`seam`](PageSpacing::seam)
     /// between pages. The first page keeps its top and the last its bottom. Rects keep the full
     /// page size, so page coordinates still map as `(p - rect.min) / scale`; neighbouring rects
-    /// overlap in the hidden margins. The pad scales with `scale` (page points), the seam does not
+    /// overlap in the hidden margins. A band that reaches the bottom records the moved rect's own
+    /// height, so it still compares as uncut despite rounding. The pad scales with `scale` (page points), the seam does not
     /// (WordCraft's `WHITE_SPACE_PAD` times the scale, `SEAM` as is). Only for one column and more than one page; otherwise the
     /// layout is unchanged.
     // wordcraft: crates/ui-egui/src/canvas/geometry.rs:28 `collapse_white_space` (its
@@ -270,8 +271,12 @@ impl PagedLayout {
             let top = if i == 0 { 0.0 } else { (finite(body_top, 0.0) * scale - pad).clamp(0.0, height) };
             let bottom = if i + 1 == count { height } else { (finite(body_bottom, 0.0) * scale + pad).clamp(top, height) };
             let y = cursor - top;
-            rects.push(Rect::from_origin_size(Point::new(rect.x0, y), rect.size()));
-            bands.push((top, bottom));
+            let moved = Rect::from_origin_size(Point::new(rect.x0, y), rect.size());
+            // Moving the rect can change its height by a rounding error; an uncut bottom is
+            // recorded as the moved rect's own height, so it still compares as untrimmed.
+            let recorded = if bottom == height { moved.height() } else { bottom };
+            rects.push(moved);
+            bands.push((top, recorded));
             cursor = y + bottom + spacing.seam;
         }
         self.rects = rects;
@@ -310,8 +315,11 @@ pub fn page_at(layout: &PagedLayout, p: Point) -> Option<usize> {
 /// - The page fitted is the largest page (so the zoom holds still while pages of other sizes
 ///   scroll past), except a single page shown on its own, which fits that page.
 /// - Width: `(width - 2 × side - gap × (n - 1)) / (page width × n)` with n the pages per row
-///   (2 for spreads); Page: the smaller of that and `(height - 2 × margin) / page height`;
-///   Height: the second alone. The width is at least 100.
+///   (2 for spreads); Height: `(height - vertical) / page height`, where `vertical` is
+///   `2 × margin` when showing one row on its own and `max(margin, 2 × gap)` when continuous
+///   (keeping a scrolling page whole from the top of the document and centred between two page
+///   gaps with the next page out of sight); Page: the smaller of the two. The width is at least
+///   100.
 /// - Clamped to [`ZOOM_RANGE`] × [`SCREEN_POINTS_PER_POINT`].
 // pdfcraft: crates/ui-egui/src/canvas/zoom.rs:259 `fit_zoom`; wordcraft:
 // crates/ui-egui/src/canvas/geometry.rs:178 (pageWidth, onePage, multiplePages).
@@ -332,7 +340,13 @@ pub fn fit_scale(sizes: &[Size], viewport: Size, fit: Fit, options: &LayoutOptio
     let gap = if options.page_gaps { spacing.gap } else { 0.0 };
     let available = (sane_extent(viewport.width) - 2.0 * spacing.side).max(MIN_FIT_WIDTH);
     let by_width = (available - gap * (per_row - 1.0)) / ((width + options.markup.max(0.0)) * per_row);
-    let by_height = (sane_extent(viewport.height) - 2.0 * spacing.margin) / height;
+    // A row shown on its own keeps `margin` above and below it. Scrolling, a page gone to sits one
+    // `gap` below the top and the next page starts one `gap` below it (two gaps), while the first
+    // page starts `margin` below the top; taking the larger keeps every page whole with the next
+    // page out of sight whenever `gap <= margin <= 2 * gap` (and leaves WordCraft's `margin == gap`
+    // spacing unchanged).
+    let vertical = if options.continuous { spacing.margin.max(2.0 * gap) } else { 2.0 * spacing.margin };
+    let by_height = (sane_extent(viewport.height) - vertical) / height;
     let scale = match fit {
         Fit::Width => by_width,
         Fit::Page => by_width.min(by_height),

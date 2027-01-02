@@ -1,3 +1,5 @@
+use std::panic::{AssertUnwindSafe, catch_unwind};
+
 use super::decode::{Layout, Patched, Prepared, Src, is_eof};
 use super::{CodecError, Decoder, SampleType, err, f16, map_err};
 
@@ -96,8 +98,7 @@ fn extend_zeros(v: &mut Vec<u8>, len: usize) {
 /// touch of every page, which dominates on a fresh multi-hundred-megabyte buffer) is spread over
 /// all cores.
 pub(super) fn zeroed(len: usize) -> Result<Vec<u8>, CodecError> {
-    let mut v = Vec::new();
-    v.try_reserve_exact(len).map_err(|_| CodecError::LimitExceeded(format!("cannot allocate {len} bytes for the image")))?;
+    let mut v = crate::options::alloc_empty(len)?;
     // The capacity is already there: this only writes the zeros.
     #[cfg(not(target_arch = "wasm32"))]
     extend_zeros(&mut v, len);
@@ -200,6 +201,17 @@ pub(super) fn decode_bands(
     Ok(tally)
 }
 
+/// Decodes strip or tile `chunk` into `buf`. Returns `false` when its data ends early. The decoder can panic on JPEG data,
+/// and such a strip or tile is an error. Where a panic aborts, as on wasm32, it still ends the program.
+fn read_chunk(dec: &mut Decoder<Patched<'_>>, chunk: u32, buf: &mut [u8]) -> Result<bool, CodecError> {
+    match catch_unwind(AssertUnwindSafe(|| dec.read_chunk_bytes(chunk, buf))) {
+        Ok(Ok(())) => Ok(true),
+        Ok(Err(e)) if is_eof(&e) => Ok(false),
+        Ok(Err(e)) => Err(map_err(e)),
+        Err(_) => Err(err("the decoder failed on a strip or tile")),
+    }
+}
+
 /// Decodes band `b` (one strip, or one row of tiles, in every plane) into its output rows.
 fn decode_band(
     lay: &Layout,
@@ -226,14 +238,12 @@ fn decode_band(
             let stride = pref.row_stride.map(|s| s.get()).ok_or_else(|| err("empty chunk row"))?;
             // In place: the strip's decoded bytes are exactly its output rows.
             if lay.direct() && pref.len == band.len() && stride == out_row {
-                match dec.read_chunk_bytes(chunk, band) {
-                    Ok(()) => tally.decoded += 1,
+                if read_chunk(dec, chunk, band)? {
+                    tally.decoded += 1;
+                } else {
                     // Rows read before the end would survive: a missing strip is zeros.
-                    Err(e) if is_eof(&e) => {
-                        band.fill(0);
-                        tally.missing += 1;
-                    }
-                    Err(e) => return Err(map_err(e)),
+                    band.fill(0);
+                    tally.missing += 1;
                 }
                 continue;
             }
@@ -247,14 +257,11 @@ fn decode_band(
                 scratch.resize(pref.len, 0);
             }
             let buf = scratch.get_mut(..pref.len).ok_or_else(|| err("scratch buffer"))?;
-            match dec.read_chunk_bytes(chunk, buf) {
-                Ok(()) => tally.decoded += 1,
-                Err(e) if is_eof(&e) => {
-                    tally.missing += 1;
-                    continue;
-                }
-                Err(e) => return Err(map_err(e)),
+            if !read_chunk(dec, chunk, buf)? {
+                tally.missing += 1;
+                continue;
             }
+            tally.decoded += 1;
             let x0 = col * lay.cw;
             let n = lay.cw.min(lay.w.saturating_sub(x0));
             for (ri, (src_row, dst_row)) in buf.chunks_exact(stride).zip(band.chunks_exact_mut(out_row)).take(rows).enumerate() {
@@ -327,14 +334,11 @@ fn read_planar_extras(
                 scratch.resize(pref.len, 0);
             }
             let buf = scratch.get_mut(..pref.len).ok_or_else(|| err("scratch buffer"))?;
-            match dec.read_chunk_bytes(chunk, buf) {
-                Ok(()) => tally.decoded += 1,
-                Err(e) if is_eof(&e) => {
-                    tally.missing += 1;
-                    continue;
-                }
-                Err(e) => return Err(map_err(e)),
+            if !read_chunk(dec, chunk, buf)? {
+                tally.missing += 1;
+                continue;
             }
+            tally.decoded += 1;
             let x0 = col * lay.cw;
             let n = lay.cw.min(lay.w.saturating_sub(x0));
             for (ri, src_row) in buf.chunks_exact(stride).take(rows).enumerate() {
@@ -355,8 +359,14 @@ fn convert_row(lay: &Layout, src: &[u8], dst: &mut [u8], n: usize, plane: usize)
     if let Some(map) = &lay.palette {
         let ob = lay.out.bytes();
         for (i, d) in dst.chunks_exact_mut(och * ob).take(n).enumerate() {
-            let index = sample_index(lay.src, src, i);
+            let index = sample_index(lay.src, src, i * lay.chunk_spp);
             let Some(rgb) = map.get(index) else { continue };
+            if och == 4 {
+                // The alpha byte follows the index.
+                if let Some(a) = d.get_mut(3) {
+                    *a = src.get(i * lay.chunk_spp + 1).copied().unwrap_or(255);
+                }
+            }
             for (c, v) in d.chunks_exact_mut(ob).zip(rgb) {
                 if ob == 1 {
                     c.copy_from_slice(&[(v >> 8) as u8]);

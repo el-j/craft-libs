@@ -1,7 +1,7 @@
 //! The item step under the layers around it: a multiple selection dragged as one, a row outside it dragged alone, and
-//! a press that shares its frame with a wheel scroll.
+//! a press that shares its frame with a wheel scroll, and the host's lead requests.
 
-use super::kit::{Count, Dismissed, List, ROW_H, Row};
+use super::kit::{Count, Dismissed, List, Marked, ROW_H, Row};
 use craft_behavior::{ItemSource, Selection, SpanLayout};
 use craft_ui::contract::{
     Bind, BindMut, Collection, CollectionEvent, CollectionProps, CollectionResponse, Common, Component, ContainerProps, Cx, DragScope, DragSelection,
@@ -70,6 +70,64 @@ impl Collection for PolicyList<'_> {
     }
 }
 
+/// A collection that asks its lead to move to `lead`, driven through the shared item step.
+#[derive(craft_ui::contract::Component)]
+#[component(collection, unregistered)]
+struct LeadToList<'a> {
+    #[common]
+    common: Common,
+    #[container]
+    props: ContainerProps,
+    items: CollectionProps,
+    selection: Bind<'a, Selection<usize>>,
+    lead: Option<usize>,
+}
+
+impl<'a> LeadToList<'a> {
+    /// A collection whose policy, selection and lead request belong to the trial.
+    fn new(items: CollectionProps, selection: Bind<'a, Selection<usize>>, lead: Option<usize>) -> Self {
+        Self { common: Common::new(), props: ContainerProps::new().sizing(craft_ui::contract::Sizing::Fill), items, selection, lead }
+    }
+}
+
+impl Component for LeadToList<'_> {
+    const ROLE: Role = Role::LIST;
+    type Style = PlainStyle;
+    type Output = CollectionResponse<usize, Dismissed>;
+
+    fn style(_: &StyleCx<'_>, _: LeadToListStyleKey) -> PlainStyle {
+        PlainStyle::default()
+    }
+
+    fn finish(self, mut cx: Cx<'_, Self>) -> Self::Output {
+        cx.collection_response()
+    }
+}
+
+impl Collection for LeadToList<'_> {
+    type Key = usize;
+    type ItemLayout = SpanLayout;
+    type Selection = Selection<usize>;
+    type Item<'r> = Row;
+    type ItemEvent = Dismissed;
+
+    fn items(&self) -> &CollectionProps {
+        &self.items
+    }
+
+    fn selection(&mut self) -> Option<BindMut<'_, Selection<usize>>> {
+        Some(self.selection.reborrow())
+    }
+
+    fn lead_to(&self) -> Option<&usize> {
+        self.lead.as_ref()
+    }
+
+    fn item_layout(&self, source: &dyn ItemSource<usize>, width: f32, _: &StyleCx<'_>) -> SpanLayout {
+        SpanLayout::new(source, width, ROW_H)
+    }
+}
+
 /// What a list reported and where its rows were.
 #[derive(Default)]
 struct Run {
@@ -94,6 +152,10 @@ impl Run {
 
     fn leads(&self) -> Vec<usize> {
         self.events.borrow().iter().filter_map(|event| if let CollectionEvent::LeadMoved { key, .. } = event { Some(*key) } else { None }).collect()
+    }
+
+    fn activated(&self) -> Vec<usize> {
+        self.events.borrow().iter().filter_map(|event| if let CollectionEvent::Activate(key) = event { Some(*key) } else { None }).collect()
     }
 }
 
@@ -133,6 +195,63 @@ fn dragging_a_selected_range_reorders_every_row_of_it() {
         .collect();
     assert_eq!(moves, [(vec![1, 2], 3)], "rows 1 and 2 land together before the row that followed row 4");
     assert_eq!(selection.borrow().items, [1, 2], "the press on a selected row kept the range for the drag");
+}
+
+/// The second click of a double click on a row of a multiple selection leaves the selection as the first click left it. A
+/// click that follows one on another list, which stood in the same place, is a first click and narrows the selection to
+/// its row.
+#[trial]
+fn a_click_that_follows_one_on_another_list_narrows_the_selection() {
+    let (run, selection) = (Run::default(), RefCell::new(Selection::new(vec![1, 2], Some(2), Some(1))));
+    let other = Cell::new(true);
+    let mut frames = Frames::new();
+    let mut show = |ui: &mut Ui| {
+        in_region(ui, Rect::from_min_size(ORIGIN, VIEW), |ui| {
+            if other.get() {
+                let _ = List::new(SelectMode::None).id_salt("other").show_items(ui, &Count(8), &mut |key, cx| {
+                    run.note(*key, cx.rect);
+                    Row::new()
+                });
+                return;
+            }
+            let mut held = selection.borrow().clone();
+            let _ = List::new(SelectMode::Multi).selection(Bind::bound(&mut held)).id_salt("list").show_items(ui, &Count(8), &mut |_, _| Row::new());
+            *selection.borrow_mut() = held;
+        });
+    };
+    frames.idle(3, &mut show);
+    let at = run.row(1).center();
+    pointer::click(&mut frames, at, &mut show);
+    other.set(false);
+    frames.idle(1, &mut show);
+    assert_eq!(selection.borrow().items, [1, 2], "premise: both rows are selected");
+    pointer::click(&mut frames, at, &mut show);
+    assert_eq!(selection.borrow().items, [1], "the first click on the list narrows the selection to its row");
+}
+
+/// A double click on a disabled row is no double click on the empty space, and a click on that row right before one on the
+/// empty space below it is not the first click of one there.
+#[trial]
+fn a_click_on_a_disabled_row_is_none_on_the_empty_space() {
+    let rows = Marked { len: 2, disabled: vec![1], headers: Vec::new(), stops: false };
+    let run = Run::default();
+    let mut frames = Frames::new();
+    let mut show = |ui: &mut Ui| {
+        in_region(ui, Rect::from_min_size(ORIGIN, VIEW), |ui| {
+            run.take(List::new(SelectMode::Multi).id_salt("list").show_items(ui, &rows, &mut |key, cx| {
+                run.note(*key, cx.rect);
+                Row::new()
+            }));
+        });
+    };
+    frames.idle(3, &mut show);
+    let edge = run.row(1).center_bottom();
+    let (row, empty) = (edge - Vec2::Y, edge + Vec2::Y);
+    for (at, expected) in [(row, 0), (row, 0), (empty, 0), (empty, 1)] {
+        pointer::click(&mut frames, at, &mut show);
+        let activated = run.events.borrow().iter().filter(|event| matches!(event, CollectionEvent::EmptyActivated { .. })).count();
+        assert_eq!(activated, expected, "after the click at {at:?}, with the row's end at {edge:?}");
+    }
 }
 
 /// A plain press on a row outside the selection picks it only when it ends as a click: a drag of the row carries it
@@ -252,6 +371,11 @@ fn drag_policies_select_once_at_start_and_carry_only_the_grabbed_row() {
         _ => panic!("a held drag previews its move"),
     };
     frames.frame(vec![pointer::release(to)], &mut show);
+    assert!(
+        !run.events.borrow().iter().any(|event| matches!(event, CollectionEvent::Reorder(_))),
+        "release resolves the current targets before committing"
+    );
+    frames.idle(1, &mut show);
     let committed = run
         .events
         .borrow()
@@ -351,4 +475,92 @@ fn a_bound_keyboard_lead_follows_the_host_without_resetting_the_rows() {
     frames.frame(vec![input::key_press(Key::ArrowDown, Modifiers::NONE)], &mut show);
     assert!(host.get() > before, "the arrow continues from the host's lead");
     assert_eq!(selected.borrow().lead, host.get());
+}
+
+/// A lead request moves Enter to the item it names, with no lead move reported, and leaves the lead where it is when
+/// it names a disabled item or a section header.
+#[trial]
+fn a_lead_request_skips_disabled_items_and_section_headers() {
+    let run = Run::default();
+    let rows = Marked { len: 6, disabled: vec![1], headers: vec![2], stops: false };
+    let selected = RefCell::new(Selection::single(0));
+    let request = Cell::new(None);
+    let mut frames = Frames::new();
+    let mut show = |ui: &mut Ui| {
+        in_region(ui, Rect::from_min_size(ORIGIN, VIEW), |ui| {
+            let mut selection = selected.borrow_mut();
+            let props = CollectionProps::new().select(SelectMode::Single);
+            let out = LeadToList::new(props, Bind::bound(&mut selection), request.get()).id_salt("lead-to").show_items(ui, &rows, &mut |key, cx| {
+                run.note(*key, cx.rect);
+                Row::new()
+            });
+            run.take(out);
+        });
+    };
+    frames.idle(3, &mut show);
+    assert!(run.row(2).height() > 0.0, "the non-stopping section header is built as a row");
+    pointer::click(&mut frames, run.row(0).center(), &mut show);
+    for (asked, lead) in [(1, 0), (2, 0), (4, 4)] {
+        run.events.borrow_mut().clear();
+        request.set(Some(asked));
+        frames.frame(vec![input::key_press(Key::Enter, Modifiers::NONE)], &mut show);
+        request.set(None);
+        assert_eq!(run.activated(), [lead], "a request for row {asked} leaves Enter on row {lead}");
+        assert!(run.leads().is_empty(), "a lead request reports no lead move: {:?}", run.leads());
+    }
+}
+
+/// A collection that binds its keyboard lead keeps Enter on the bound lead when it also asks for another lead.
+#[trial]
+fn a_bound_keyboard_lead_takes_precedence_over_a_lead_request() {
+    let (run, rows) = (Run::default(), Count(6));
+    let selected = RefCell::new(Selection::single(3));
+    let mut frames = Frames::new();
+    let mut show = |ui: &mut Ui| {
+        in_region(ui, Rect::from_min_size(ORIGIN, VIEW), |ui| {
+            let mut selection = selected.borrow_mut();
+            let props = CollectionProps::new().select(SelectMode::Single).keyboard_lead(Some(3_usize));
+            let out = LeadToList::new(props, Bind::bound(&mut selection), Some(1)).id_salt("bound").show_items(ui, &rows, &mut |key, cx| {
+                run.note(*key, cx.rect);
+                Row::new()
+            });
+            run.take(out);
+        });
+    };
+    frames.idle(3, &mut show);
+    pointer::click(&mut frames, run.row(3).center(), &mut show);
+    run.events.borrow_mut().clear();
+    frames.frame(vec![input::key_press(Key::Enter, Modifiers::NONE)], &mut show);
+    assert_eq!(run.activated(), [3], "Enter acts on the bound lead, not the requested one");
+}
+
+/// A cleared keyboard lead ignores a lead request and keeps the previous lead position as the Shift-click anchor.
+#[trial]
+fn a_cleared_keyboard_lead_ignores_a_lead_request_when_selecting_a_range() {
+    let (run, rows) = (Run::default(), Count(6));
+    let selected = RefCell::new(Selection::default());
+    let host = Cell::new(Some(1_usize));
+    let request = Cell::new(None);
+    let mut frames = Frames::new();
+    let mut show = |ui: &mut Ui| {
+        in_region(ui, Rect::from_min_size(ORIGIN, VIEW), |ui| {
+            let mut selection = selected.borrow_mut();
+            let props = CollectionProps::new().select(SelectMode::Multi).keyboard_lead(host.get());
+            let out = LeadToList::new(props, Bind::bound(&mut selection), request.get()).id_salt("cleared").show_items(ui, &rows, &mut |key, cx| {
+                run.note(*key, cx.rect);
+                Row::new()
+            });
+            run.take(out);
+        });
+    };
+    frames.idle(3, &mut show);
+    host.set(None::<usize>);
+    request.set(Some(3));
+    frames.hold(Modifiers { shift: true, ..Modifiers::NONE });
+    pointer::click(&mut frames, run.row(5).center(), &mut show);
+    assert_eq!(
+        selected.borrow().items,
+        [1, 2, 3, 4, 5],
+        "Shift-click selects from the previous lead at row 1 through row 5 when the bound lead is cleared"
+    );
 }

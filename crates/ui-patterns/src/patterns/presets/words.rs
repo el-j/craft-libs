@@ -25,6 +25,8 @@ craft_ui::words! {
         count: count "presetFooter.count" = "{n} preset" | "{n} presets";
         empty: "presetBrowser.empty" = "No presets";
         no_match: "presetBrowser.noMatch" = "No presets match";
+        selection_restored: template "presetBrowser.selectionRestored" = "{name} selected";
+        selection_restored_count: count "presetBrowser.selectionRestoredCount" = "{n} preset selected" | "{n} presets selected";
         group_count: count "presetBrowser.groupCount" = "{n} preset" | "{n} presets";
         loaded: template "presetFiles.loaded" = "Loaded {file}";
         saved: template "presetFiles.saved" = "Saved {file}";
@@ -37,14 +39,27 @@ craft_ui::words! {
 
         custom: "presetPicker.custom" = "Custom";
         mixed: "presetPicker.mixed" = "Mixed";
+        edit: "presetPicker.edit" = "Edit";
+        edit_named: template "presetPicker.editNamed" = "Edit {name}";
         built_in: template "namedPresetRow.builtIn" = "{name} (built-in)";
         name_taken: "namedPresetRow.nameTaken" = "A preset with this name already exists.";
         name_invalid: "namedPresetRow.nameInvalid" = "This name can't be used.";
         more: "namedPresetRow.more" = "Manage presets";
         save_as_new: "namedPresetRow.saveAsNew" = "Save as New Preset…";
+        /// The commit button of the name prompt on its own line, for a new preset.
+        save: "namedPresetRow.save" = "Save";
+        /// The placeholder of the name prompt on its own line, which shows no label beside the field.
+        preset_name: "namedPresetRow.presetName" = "Preset name";
 
         manager_kind: "presetManager.kind" = "Preset Type";
         manager_empty: "presetManager.empty" = "No presets of this type.";
         done: "presetManager.done" = "Done";
+        /// The gear button at the top right of the manager's list, and its menu.
+        manager_options: "presetManager.options" = "Preset Manager options";
+        text_only: "presetManager.textOnly" = "Text Only";
+        small_thumbnail: "presetManager.smallThumbnail" = "Small Thumbnail";
+        large_thumbnail: "presetManager.largeThumbnail" = "Large Thumbnail";
+        small_list: "presetManager.smallList" = "Small List";
+        large_list: "presetManager.largeList" = "Large List";
     }
 }

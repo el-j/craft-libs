@@ -170,6 +170,7 @@ fn foreign_error(say: &Say, e: &ForeignError) -> String {
 fn read_note(say: &Say, n: ReadNote) -> String {
     match n {
         ReadNote::Numpad => say.words().numeric_keypad_key_read_as_main.as_str().to_owned(),
+        ReadNote::Azerty => say.words().character_read_as_french_key.as_str().to_owned(),
         _ => String::new(),
     }
 }
@@ -178,7 +179,9 @@ fn read_note(say: &Say, n: ReadNote) -> String {
 fn binding_text(say: &Say, env: &Env<'_>, b: &Binding, home: Option<&craft_keymap::Scope>) -> String {
     let chord = say.trigger(&b.trigger, env.keymap.platform());
     match &b.scope {
-        Some(s) if Some(s) != home => say.words().chord_scope.fill(&[("chord", chord.as_str()), ("scope", say.scope_name(s).as_str())]),
+        Some(s) if Some(s) != home => {
+            say.words().chord_scope.fill(&[("chord", chord.as_str()), ("scope", say.scope_name(env.keymap.scopes(), s).as_str())])
+        }
         _ => chord,
     }
 }
@@ -318,6 +321,7 @@ fn plan_view(ui: &mut Ui, now: f64, env: &mut Env<'_>, state: &mut DialogState, 
         (report.unmatched_without_shortcut, &w.count_without_shortcut),
         (report.unreadable.len(), &w.count_unreadable),
         (report.approximated.len(), &w.count_approximate),
+        (report.suggestions_omitted, &w.count_suggestions_omitted),
         (report.truncated, &w.count_cut),
     ] {
         if n > 0 {
@@ -330,7 +334,7 @@ fn plan_view(ui: &mut Ui, now: f64, env: &mut Env<'_>, state: &mut DialogState, 
         TextField::new(w.set_name.clone(), Bind::bound(&mut name)).id_salt("shortcuts.import.name").show(ui);
         let import = if env.sets.is_some() { w.import_as_new_set.clone() } else { w.import.clone() };
         let valid = env.sets.is_none() || craft_keymap::profiles::set_name(&name).is_some();
-        if clicked(&Button::new(import).id_salt("shortcuts.import.ok").enabled(valid).show(ui)) {
+        if clicked(&Button::new(import).id_salt("shortcuts.import.ok").enabled(valid && env.options.editable).show(ui)) {
             act = Some(Act::Import);
         }
         if clicked(&Button::new(w.cancel_import.clone()).id_salt("shortcuts.import.cancel").show(ui)) {

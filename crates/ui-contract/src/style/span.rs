@@ -15,6 +15,8 @@ pub struct Span<'a> {
     pub tabular: bool,
     /// The monospace face.
     pub mono: bool,
+    /// A mono span set at its run's role size instead of the theme's mono size.
+    pub role_size: bool,
     /// The muted text colour.
     pub muted: bool,
     /// A shortcut hint: muted.
@@ -31,6 +33,9 @@ pub struct Span<'a> {
     pub link: bool,
     /// Underlined in the ink of this tone.
     pub flag: Option<Tone>,
+    /// Without the kerning to the spans beside it, also where they look the same. Neighbors that look different are
+    /// never kerned.
+    pub apart: bool,
 }
 
 impl<'a> Span<'a> {
@@ -41,6 +46,7 @@ impl<'a> Span<'a> {
             italic: false,
             tabular: false,
             mono: false,
+            role_size: false,
             muted: false,
             shortcut: false,
             highlight: false,
@@ -49,6 +55,7 @@ impl<'a> Span<'a> {
             strong: false,
             link: false,
             flag: None,
+            apart: false,
         }
     }
 
@@ -76,9 +83,16 @@ impl<'a> Span<'a> {
         self
     }
 
-    /// The monospace face.
+    /// The monospace face, at the theme's mono size.
     pub fn mono(mut self) -> Self {
         self.mono = true;
+        self
+    }
+
+    /// Sets a mono span at its run's role size instead of the theme's mono size: a readout that grows through the type
+    /// roles. A span that is not mono keeps its role's size anyway.
+    pub fn at_role_size(mut self) -> Self {
+        self.role_size = true;
         self
     }
 

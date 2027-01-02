@@ -36,6 +36,8 @@ pub(crate) trait ObjectLike<'a>: TryFrom<Object<'a>> + Readable<'a> + Debug + Cl
     /// PdfCraft patch (32): whether this is several items of an array, read one by one (a tuple).
     /// Such a thing can't itself be given by reference, so one at its start is its first item's.
     const GROUP: bool = false;
+    /// Craft patch (shared resources): whether this is a dictionary and nothing else.
+    const DICT: bool = false;
 }
 
 /// A trait for PDF objects that can be borrowed directly from an [`Object`].
@@ -298,7 +300,7 @@ pub fn dict_or_stream<'a, 'b>(
 
 mod macros {
     macro_rules! object {
-        ($t:ident $(<$l:lifetime>),*, $s:ident) => {
+        ($t:ident $(<$l:lifetime>),*, $s:ident $(, dict = $dict:literal)?) => {
             impl<'a> TryFrom<Object<'a>> for $t$(<$l>),* {
                 type Error = ();
 
@@ -310,7 +312,9 @@ mod macros {
                 }
             }
 
-            impl<'a> crate::object::ObjectLike<'a> for $t$(<$l>),* {}
+            impl<'a> crate::object::ObjectLike<'a> for $t$(<$l>),* {
+                $(const DICT: bool = $dict;)?
+            }
 
             impl<'a> crate::object::ObjectRefLike<'a> for $t$(<$l>),* {
                 fn cast_ref<'b>(obj: &'b crate::object::Object<'a>) -> Option<&'b Self> {
@@ -397,7 +401,9 @@ mod tests {
         assert_eq!(size_of::<Name<'_>>(), 32);
         assert_eq!(size_of::<Null>(), 0);
         assert_eq!(size_of::<Number>(), 16);
-        assert_eq!(size_of::<Stream<'_>>(), 24);
+        // Craft patch: a stream also records whether its `endstream` was verified; `Object` keeps
+        // its size.
+        assert_eq!(size_of::<Stream<'_>>(), 32);
         assert_eq!(size_of::<String<'_>>(), 32);
     }
 }

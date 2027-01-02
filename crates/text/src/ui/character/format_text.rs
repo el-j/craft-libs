@@ -1,9 +1,9 @@
-//! [`FormatText`]: the Format Text panel, a character and paragraph editor in five rows.
+//! [`FormatText`]: the Format Text panel, a character and paragraph editor.
 
 use std::ops::RangeInclusive;
 
 use crate::ui::length::{DocUnit, shown};
-use craft_behavior::{EditEvent, IconId};
+use craft_behavior::{ColumnWidth, EditEvent, IconId};
 use craft_theme::Srgba;
 use craft_ui::buttons::{IconButton, PopupMark};
 use craft_ui::choice::Swatch;
@@ -11,7 +11,6 @@ use craft_ui::contract::{
     Bind, Entry, FieldLayout, Gap, GlyphLabel, LabelKind, NoValue, Outcome, PopupKind, Props as _, Show as _, ShowContainer as _, SideLabel, Sizing,
     Trigger, clicked,
 };
-use craft_ui::display::Divider;
 use craft_ui::form::Field;
 use craft_ui::layout_components::{Grid, Row, Stack};
 use craft_ui::menu::Menu;
@@ -19,6 +18,9 @@ use craft_ui::patterns::form_dialogs::HostRequests;
 use craft_ui::pickers::Select;
 use craft_ui::runtime::env::{Env, Label, Units};
 use egui::{Response, Ui};
+
+#[cfg(feature = "font-picker")]
+use craft_font_manager::picker::FontPick;
 
 #[cfg(feature = "font-picker")]
 use super::FontPickerSource;
@@ -118,6 +120,10 @@ pub struct FormatTextOutput {
     pub response: Response,
     /// The edit events of this pass, in the order of the controls; a scrub or a typing run is one gesture.
     pub edits: Vec<EditEvent<FormatTextChange>>,
+    /// How the font picker picked the family or the host row of this pass: a row of the open list, a typed name, or a
+    /// step of the closed field. `None` in a pass without such a pick.
+    #[cfg(feature = "font-picker")]
+    pub family_picked_by: Option<FontPick>,
     /// The colour swatch was clicked: the app opens its colour picker for this request.
     pub requests: HostRequests,
 }
@@ -134,7 +140,7 @@ impl Outcome for FormatTextOutput {
 const LINE_PRESETS: [LineSpacing; 5] =
     [LineSpacing::Auto, LineSpacing::Multiple(1.0), LineSpacing::Multiple(1.15), LineSpacing::Multiple(1.5), LineSpacing::Multiple(2.0)];
 
-/// The Format Text panel pattern: five rows (font; size, colour, list buttons, alignment; bold, italic, underline,
+/// The Format Text panel pattern: six rows (font; size and colour; list buttons and alignment; bold, italic, underline,
 /// superscript, subscript; line and paragraph spacing; scale and character spacing). A control in `unsupported` is
 /// disabled with its reason. It keeps no state between passes: each pass reports only the edits of its own input.
 ///
@@ -231,7 +237,7 @@ impl<'a> FormatText<'a> {
         let dialog_words = env.words::<ParagraphDialogWords>();
         let units = env.units();
         let unit = DocUnit::points();
-        let lengths = Lengths { units: &units, unit };
+        let lengths = Lengths { units: &units, unit, target: None };
         let reason = |control: FormatControl| unsupported.iter().find(|(c, _)| *c == control).map(|(_, reason)| reason);
 
         let size_presets = length_menu(&units, unit, self.size_presets);
@@ -332,22 +338,35 @@ impl<'a> FormatText<'a> {
         ];
 
         let mut edits: Vec<EditEvent<FormatTextChange>> = Vec::new();
+        #[cfg(feature = "font-picker")]
+        let mut family_picked_by = None;
         let mut requests = HostRequests::new();
         let character_edits = |events: Vec<EditEvent<CharacterChange>>| events.into_iter().map(|event| event.map(FormatTextChange::Character));
 
-        let panel = Stack::new().label(self.label).show(ui, |ui, _| {
+        // The panel is as wide as the room its fill-width font field lays out in.
+        let panel = Stack::new().fill_width().label(self.label).show(ui, |ui, _| {
             // The font, across the panel.
             #[cfg(feature = "font-picker")]
             let family = family_field(ui, &cw, character, families, reason(FormatControl::Font), Some(Sizing::FillWidth), picker.as_mut());
             #[cfg(not(feature = "font-picker"))]
             let family = family_field(ui, &cw, character, families, reason(FormatControl::Font), Some(Sizing::FillWidth));
+            #[cfg(feature = "font-picker")]
+            {
+                family_picked_by = family.picked_by;
+            }
             edits.extend(character_edits(family.edits));
             if let Some(key) = family.host_picked {
                 edits.push(picked_event(FormatTextChange::HostFont(key), cw.family.as_str()));
             }
 
-            // Size and colour, the list buttons, the alignment menu.
-            Row::new().gap(Gap::Tight).show(ui, |ui, _| {
+            // A short number, its point unit and the preset arrow. Keep the swatch beside it as the panel grows.
+            let widths = &env.tokens.size.length.number;
+            let size_width = match character.size {
+                Some(size) if (0.0..100.0).contains(&size) && size.fract() == 0.0 => widths.sm,
+                _ => widths.md,
+            };
+            let columns = vec![craft_behavior::ColumnWidth::Fixed(size_width), craft_behavior::ColumnWidth::Content];
+            Grid::of_columns(columns).show(ui, |ui, _| {
                 let size = LengthRow {
                     label: cw.size.clone(),
                     // Production's size field carries no glyph: the room goes to its value ("Mixed", "14 pt").
@@ -373,8 +392,10 @@ impl<'a> FormatText<'a> {
                 if let Some(request) = well.inner.flatten() {
                     requests.request_color(request);
                 }
-                Divider::vertical().show(ui);
+            });
 
+            // Paragraph actions share their own row so they cannot squeeze the size value.
+            Row::new().gap(Gap::Tight).show(ui, |ui, _| {
                 for &(kind, icon, name, control) in &lists {
                     let button = disabled_for(IconButton::new(IconId::new(icon)).label(name.clone()), name, reason(control)).show(ui);
                     if clicked(&button) {
@@ -422,8 +443,12 @@ impl<'a> FormatText<'a> {
                 edits.extend(number_change(event, ParagraphChange::SpaceAfter).into_iter().map(|event| event.map(FormatTextChange::Paragraph)));
             });
 
-            // Horizontal scale and character spacing.
-            Grid::new(&TWO_COLUMNS).fill_width().show(ui, |ui, _| {
+            // Each field needs a number cell, its inside glyph and its preset affordance.
+            // When a half row cannot hold those parts, give each field a full row.
+            const ONE_COLUMN: [ColumnWidth; 1] = [ColumnWidth::fill(1.0)];
+            let cell = env.tokens.size.length.number.md + env.tokens.size.control.md + 2.0 * env.tokens.space.pad.control;
+            let columns = if ui.available_width() < 2.0 * cell + env.tokens.space.gap.row { &ONE_COLUMN[..] } else { &TWO_COLUMNS[..] };
+            Grid::new(columns).fill_width().show(ui, |ui, _| {
                 let scale = PlainRow {
                     label: cw.horizontal_scale.clone(),
                     side: mark(GlyphLabel::text("↔T"), None, FieldLayout::Inside),
@@ -456,7 +481,13 @@ impl<'a> FormatText<'a> {
                 edits.extend(character_edits(number_change(event, CharacterChange::CharSpacing).into_iter().collect()));
             });
         });
-        FormatTextOutput { response: panel.output, edits, requests }
+        FormatTextOutput {
+            response: panel.output,
+            edits,
+            #[cfg(feature = "font-picker")]
+            family_picked_by,
+            requests,
+        }
     }
 }
 

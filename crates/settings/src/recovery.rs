@@ -10,6 +10,14 @@ use std::time::{SystemTime, UNIX_EPOCH};
 /// new path. Never overwrites: a name that exists gets a `-<n>` suffix.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn move_aside(path: &Path) -> io::Result<PathBuf> {
+    let target = aside_path(path)?;
+    std::fs::rename(path, &target)?;
+    Ok(target)
+}
+
+/// The first free name that [`move_aside`] can give the file at `path`.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn aside_path(path: &Path) -> io::Result<PathBuf> {
     let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("config");
     let ext = path.extension().and_then(|s| s.to_str()).unwrap_or("toml");
     let dir = path.parent().unwrap_or_else(|| Path::new("."));
@@ -25,7 +33,6 @@ pub fn move_aside(path: &Path) -> io::Result<PathBuf> {
             }
             continue;
         }
-        std::fs::rename(path, &target)?;
         return Ok(target);
     }
 }
@@ -58,7 +65,8 @@ pub fn write_backup(path: &Path, text: &str) -> io::Result<()> {
         }
         craft_atomic::WriteOptions::default()
             .with_new_file_permissions(craft_atomic::NewFilePermissions::Private)
-            .atomic_write(&backup, text.as_bytes())?;
+            .atomic_write(&backup, text.as_bytes())
+            .or_else(|e| if craft_atomic::written_but_not_flushed(&e) { Ok(()) } else { Err(e) })?;
         // The group bits were granted to the config's group; the new file may have been created
         // in another (a setgid directory, a different primary group).
         let grouped = config.as_ref().is_some_and(|m| std::os::unix::fs::chown(&backup, None, Some(m.gid())).is_ok());
@@ -69,6 +77,7 @@ pub fn write_backup(path: &Path, text: &str) -> io::Result<()> {
         craft_atomic::WriteOptions::default()
             .with_new_file_permissions(craft_atomic::NewFilePermissions::Private)
             .atomic_write(&backup, text.as_bytes())
+            .or_else(|e| if craft_atomic::written_but_not_flushed(&e) { Ok(()) } else { Err(e) })
     }
 }
 

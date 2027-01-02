@@ -1,6 +1,8 @@
 //! Hostile-input tests for the work, memory and overflow bounds: ported from PdfCraft's
 //! raster tests, which draw the same streams through a PDF. Here a stream "draws" when it decodes.
 
+use crate::bitmap::INTEGER_WORK;
+use crate::error::OverflowError;
 use crate::{Decoder, Image};
 
 #[derive(Default)]
@@ -487,6 +489,62 @@ fn jbig2_classes_of_no_symbols_decode_no_bitmap() {
     assert_eq!(finished.recv_timeout(std::time::Duration::from_secs(120)), Ok(true));
 }
 
+/// A symbol dictionary may hold as many pixels as the largest page bitmap, 2^28, and no more.
+#[test]
+fn jbig2_a_symbol_dictionary_holds_as_many_pixels_as_a_page() {
+    let stream = |heights: &[u32]| {
+        let mut stream = black_jbig2_page();
+        jbig2_segment(&mut stream, 1, 0, &[], &wide_jbig2_dictionary(65535, heights));
+        stream
+    };
+    assert!(jbig2_image_draws(&stream(&[1100])), "72,088,500 pixels, past 2^26");
+    assert!(jbig2_image_draws(&stream(&[2047, 2048])), "268,365,825 pixels, within 2^28");
+    assert!(!jbig2_image_draws(&stream(&[2048, 2049])), "268,496,895 pixels, past 2^28");
+}
+
+/// New symbols count towards the page's bound as they are decoded, whatever the dictionary
+/// exports: a row takes a word at least, so symbols of one column held hundreds of MiB within the
+/// bound on a dictionary's pixels, and exporting none of them they were never counted at all.
+#[test]
+fn jbig2_new_symbols_count_towards_a_pages_bound() {
+    let stream = |height: u32| {
+        let mut stream = black_jbig2_page();
+        jbig2_segment(&mut stream, 1, 0, &[], &narrow_jbig2_dictionary(65534, height));
+        stream
+    };
+    assert!(jbig2_image_draws(&stream(100)), "65,534 symbols of 100 rows fit");
+    assert!(!jbig2_image_draws(&stream(300)), "of 300 rows they don't");
+}
+
+/// New symbols are held to what the page has left, headers included, not to the whole bound. These
+/// four regions leave it 512 words, and the dictionary after them exports nothing, so only that
+/// check can refuse it.
+#[test]
+fn jbig2_new_symbols_are_held_to_what_a_page_has_left() {
+    // The words a stored white region of `width` x `height` takes (`PageState::store_region`).
+    let stored = |width: u32, height: u32| {
+        u64::from(width.div_ceil(crate::bitmap::WORD_BITS)) * u64::from(height) + crate::bitmap::BITMAP_WORDS as u64 + crate::ENTRY_WORDS
+    };
+    let left = 512;
+    let room = crate::MAX_RETAINED_WORDS - 2 * stored(16384, 16384) - left;
+    // A region 16,384 wide takes 512 words a row, and one 32 wide a word a row, for the rest.
+    let wide = u32::try_from((room - stored(16384, 0) - stored(32, 0) - 1) / 512).unwrap();
+    let narrow = u32::try_from(room - stored(16384, wide) - stored(32, 0)).unwrap();
+    let stream = |dictionary: &[u8]| {
+        let mut stream = black_jbig2_page();
+        jbig2_segment(&mut stream, 1, 36, &[], &jbig2_white_region(16384, 16384));
+        jbig2_segment(&mut stream, 2, 36, &[], &jbig2_white_region(16384, 16384));
+        jbig2_segment(&mut stream, 3, 36, &[], &jbig2_white_region(16384, wide));
+        jbig2_segment(&mut stream, 4, 36, &[], &jbig2_white_region(32, narrow));
+        jbig2_segment(&mut stream, 5, 0, &[], dictionary);
+        stream
+    };
+    assert!(jbig2_image_draws(&stream(&narrow_jbig2_dictionary(1, 100))), "100 rows fit");
+    assert!(!jbig2_image_draws(&stream(&narrow_jbig2_dictionary(1, 1000))), "1,000 rows don't");
+    assert!(jbig2_image_draws(&stream(&zero_width_jbig2_dictionary(10, false))), "10 headers fit");
+    assert!(!jbig2_image_draws(&stream(&zero_width_jbig2_dictionary(100, false))), "100 headers don't");
+}
+
 /// Each item a JBIG2 stream decodes costs its work, and the stream may ask for 2^30: four of the
 /// largest pages, some 6 s to 17 s. Each bitmap is bounded on its own, but nothing bounded how many
 /// there were, so 1,140 bytes of generic regions took over 40 s, and a 795-byte PDF's one halftone
@@ -802,4 +860,79 @@ fn jbig2_placements_at_the_end_of_an_i32_draw_nothing() {
     assert!(ink(hex(OFFSET), 16, 12) > 0, "a symbol refined by an offset of i32::MIN");
     assert_eq!(ink(hex(UPPER_LINE), 16, 12), 0, "an upper range line past an i32");
     assert_eq!(ink(hex(LOWER_LINE), 16, 12), 0, "a lower range line past an i32");
+}
+
+/// A white page of `columns` × `rows` black marks of 4 × 4 pixels, 6 apart: one symbol, placed by one
+/// Huffman-coded text region.
+fn jbig2_page_of_marks(columns: u32, rows: u32) -> Vec<u8> {
+    let (width, height) = (columns * 6, rows * 6);
+    let mut page = [width.to_be_bytes(), height.to_be_bytes()].concat();
+    page.extend_from_slice(&[0; 11]); // resolution, flags (default pixel white), striping
+    let mut stream = Vec::new();
+    jbig2_segment(&mut stream, 0, 48, &[], &page);
+
+    let mut bits = Bits::default();
+    bits.put(0b111_0000, 7); // height class delta 4 (B.4)
+    bits.put(0b111_0001, 7); // width delta 4 (B.2)
+    bits.put(0b11_1111, 6); // end of the class (B.2)
+    bits.table_b1(0); // BMSIZE 0, stored (B.1)
+    bits.align();
+    for _ in 0..4 {
+        bits.put(0xF0, 8);
+    }
+    bits.table_b1(0);
+    bits.table_b1(1);
+    let mut dictionary = vec![0x00, 0x01]; // Huffman, tables B.4, B.2, B.1, B.1
+    dictionary.extend_from_slice(&1u32.to_be_bytes()); // exported
+    dictionary.extend_from_slice(&1u32.to_be_bytes()); // new
+    dictionary.extend_from_slice(&bits.bytes);
+    jbig2_segment(&mut stream, 1, 0, &[], &dictionary);
+
+    let mut text = jbig2_region_info(width, height);
+    text.extend_from_slice(&[0x00, 0x11, 0, 0]); // Huffman, top left; tables B.6, B.8, B.11
+    text.extend_from_slice(&(columns * rows).to_be_bytes());
+    let mut bits = Bits::default();
+    for code in 0..35 {
+        bits.put(u32::from(code == 1), 4); // only run code 1, one bit long
+    }
+    bits.put(0, 1); // symbol 0 is one bit long
+    bits.align();
+    bits.put(0, 1); // the first strip's T, -1 (B.11)
+    for row in 0..rows {
+        if row == 0 {
+            bits.put(0, 1); // delta T 1 (B.11)
+        } else {
+            bits.put(0b1_1011, 5); // delta T 6 (B.11)
+        }
+        bits.put(0, 9); // first S 0 (B.6)
+        bits.put(0, 1); // symbol 0
+        for _ in 1..columns {
+            bits.put(0b11_1010, 6); // delta S 3, from the mark's last column (B.8)
+            bits.put(0, 1); // symbol 0
+        }
+        bits.put(0b01, 2); // end of the strip (B.8)
+    }
+    text.extend_from_slice(&bits.bytes);
+    jbig2_segment(&mut stream, 2, 6, &[1], &text);
+    stream
+}
+
+/// A 300 dpi scan of a handwritten page places 10,000 to 20,000 marks in one text region, and the
+/// decoder refused a region of more than 10,000, so the page was blank (storytold/pdfcraft#10667).
+/// The decoding work bounds the marks instead: each costs at least the integers it reads, and a
+/// region is refused when the work left is one short of what it takes.
+#[test]
+fn jbig2_a_text_region_draws_as_many_marks_as_its_work_allows() {
+    for (columns, rows) in [(100, 100), (100, 101), (120, 150)] {
+        let stream = jbig2_page_of_marks(columns, rows);
+        let marks = u64::from(columns * rows);
+        assert_eq!(black_pixels(&stream), 16 * marks, "{marks} marks of 16 pixels");
+
+        let image = Image::new_embedded(&stream, None).unwrap();
+        let decode = |mut work: u64| image.decode_within(&mut Count::default(), &mut work).map(|()| work);
+        let spent = u64::MAX - decode(u64::MAX).unwrap();
+        assert!(spent > marks * 4 * INTEGER_WORK, "{marks} marks cost {spent}");
+        assert_eq!(decode(spent), Ok(0));
+        assert_eq!(decode(spent - 1), Err(OverflowError::DecodingWork.into()));
+    }
 }

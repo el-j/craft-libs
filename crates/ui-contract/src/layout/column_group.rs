@@ -3,14 +3,27 @@
 use crate::runtime::layout_memory;
 use crate::runtime::memory::sub;
 use crate::runtime::pass_state;
+use crate::runtime::replay;
 use craft_behavior::ColumnKey;
 use egui::{Context, Id, Ui, Vec2};
 use std::collections::HashMap;
 use std::fmt::Debug;
 use std::hash::Hash;
+use std::sync::Arc;
 
 /// The column the label step puts side labels in.
 pub(crate) const LABELS: ColumnKey = ColumnKey::new("labels");
+
+/// The most a row needs past a shared label column: its gap and its control's least width.
+pub(crate) const LABEL_CONTROL: ColumnKey = ColumnKey::new("label_control");
+
+/// The most a field needs past the label column, its gap and its control's least width, of the fields that the room
+/// cannot fit beside the column. Zero while every field fits.
+pub(crate) const LABEL_STACK: ColumnKey = ColumnKey::new("label_stack");
+
+/// The lead slot before the beside labels of a group (`ContainerProps::lead`): the slot and its gap where one row of
+/// the group has a lead, zero where none has.
+pub(crate) const LEAD: ColumnKey = ColumnKey::new("lead");
 
 /// The column the label step puts glyph labels (an icon or a short text such as "W") in.
 pub(crate) const GLYPHS: ColumnKey = ColumnKey::new("glyphs");
@@ -37,7 +50,9 @@ impl layout_memory::Contribution for Reported {
 
     fn report(&self) -> Option<(Id, f32)> {
         match &self.report {
-            Report::Width(column, width) => Some((self.group.with(("width", column)), *width)),
+            // A real run reports no width of 0 (`report_width`), so the measuring run's does not count either.
+            Report::Width(column, width) if *width > 0.0 => Some((self.group.with(("width", column)), *width)),
+            Report::Width(..) => None,
             // Only a measuring run reports how far a row reaches past the columns: the group's extent is a measure.
             Report::Beyond(..) => None,
         }
@@ -94,15 +109,44 @@ fn add(ctx: &Context, frame: Id, report: Report) -> Option<f32> {
     .flatten()
 }
 
-/// Makes `report` to `group` through layout memory, which hands it forward from a measuring run.
-fn report(ctx: &Context, group: Id, report: Report) -> Option<f32> {
-    layout_memory::contribute(ctx, std::sync::Arc::new(Reported { group, report: report.clone() }));
-    // The contribution added it already; this reads what the group holds now.
-    let read = match report {
-        Report::Width(column, _) => Report::Width(column, 0.0),
-        Report::Beyond(columns, _) => Report::Beyond(columns, 0.0),
-    };
-    add(ctx, group, read)
+/// Raises column `column` of the innermost open group `group` to `content`: the column's width now, and the measuring
+/// runs open when the group opened; `None` when that group is not open.
+fn widen(ctx: &Context, group: Id, column: &ColumnKey, content: f32) -> Option<(f32, usize)> {
+    pass_state::with::<Open, _>(ctx, |open| {
+        open.0.iter_mut().rev().find_map(|frame| match frame {
+            Frame::Group { id, widest, depth, .. } if *id == group => {
+                let width = match widest.get_mut(column) {
+                    Some(width) => {
+                        *width = width.max(content);
+                        *width
+                    }
+                    None => *widest.entry(column.clone()).or_insert(content.max(0.0)),
+                };
+                Some((width, *depth))
+            }
+            _ => None,
+        })
+    })
+}
+
+/// Reports `content` in `column` to the open group `group` through layout memory, which hands the report forward from
+/// a measuring run: the column's width now, and the measuring runs open when the group opened; `None` when the group
+/// is not open. A width of zero or less (or NaN) counts as 0 and cannot widen the column.
+fn report_width(ctx: &Context, group: Id, column: &ColumnKey, content: f32) -> Option<(f32, usize)> {
+    let content = if content.is_nan() { 0.0 } else { content.max(0.0) };
+    // A width of 0 only reads the column, except the first in a measuring run of a column the group has no entry for:
+    // that one hands the entry forward, so a pass that takes the kept transcript sums the column into the group's
+    // extent as the run did.
+    if content == 0.0 {
+        let first = crate::runtime::measure::active(ctx)
+            && with_frame(ctx, group, |widest, _| widest.is_some_and(|widest| !widest.contains_key(column))).unwrap_or(false);
+        if !first {
+            return widen(ctx, group, column, 0.0);
+        }
+    }
+    let reported = Reported { group, report: Report::Width(column.clone(), content) };
+    let share = || -> Arc<dyn layout_memory::Contribution> { Arc::new(Reported { group, report: Report::Width(column.clone(), content) }) };
+    layout_memory::contribute_by(ctx, &reported, || widen(ctx, group, column, content), share)
 }
 
 /// The groups open in this pass, innermost last.
@@ -116,8 +160,19 @@ enum Frame {
     /// label column read by a row of a `sized` Through frame inside, any other column read by any row.
     /// `stays`: per label column, the widest the column could be for every row that placed its label beside it in a
     /// measuring run to keep it there (`note_beside`).
+    /// `opened`: the widths the group opened at, which the sweep before this one found (`settle_columns`), if there was
+    /// one.
     /// `depth`: the measuring runs open when the group opened (`layout_memory::depth`).
-    Group { id: Id, widest: Columns, beyond: HashMap<Vec<ColumnKey>, f32>, early: Columns, stays: Columns, room: Option<f32>, depth: usize },
+    Group {
+        id: Id,
+        widest: Columns,
+        beyond: HashMap<Vec<ColumnKey>, f32>,
+        early: Columns,
+        stays: Columns,
+        opened: Option<Box<Columns>>,
+        room: Option<f32>,
+        depth: usize,
+    },
     /// A plain container's body in the group around it: its rows read and report that group's widths, as the rows
     /// directly in the group do. Their reaches past the columns stay here, and the container hands them on to the
     /// frame around it (`Reached`). `room`: the width the container was offered. `sized`: the container shows at the
@@ -137,9 +192,9 @@ enum Frame {
     Cell { group: Id, sized: bool },
 }
 
-/// Whether `column` is one the label step puts labels in.
+/// Whether `column` is one the label step puts labels in, or the lead slot before them.
 fn labels(column: &ColumnKey) -> bool {
-    *column == LABELS || *column == GLYPHS
+    *column == LABELS || *column == GLYPHS || *column == LABEL_CONTROL || *column == LABEL_STACK || *column == LEAD
 }
 
 impl Open {
@@ -166,6 +221,25 @@ impl Open {
 
 /// A width per column key.
 pub(crate) type Columns = HashMap<ColumnKey, f32>;
+
+/// The most sweeps of a group's rows in one measuring run (`settle_columns`). The label columns settle in three: the
+/// first finds the widest label, the second the fields that stack under their labels beside it, and the third measures
+/// every row at both.
+const SWEEPS: usize = 4;
+
+/// Runs `sweep`, a measuring sweep of a group's rows opened at the widths it is given, until every row measured at the
+/// widths the group ends at. While one did not, `sweep` returns the widths it found beside its result and leaves nothing
+/// behind (`contract::draft`), and the next sweep opens at them. The last of `SWEEPS` sweeps, the one given `true`, stands
+/// whether the rows settled or not.
+pub(crate) fn settle_columns<T, W>(mut sweep: impl FnMut(Option<W>, bool) -> (T, Option<W>)) -> T {
+    let mut seed = None;
+    for _ in 1..SWEEPS {
+        let (swept, unsettled) = sweep(seed, false);
+        let Some(widths) = unsettled else { return swept };
+        seed = Some(widths);
+    }
+    sweep(seed, true).0
+}
 
 /// How far the rows of a plain container's body reached past the columns of the group around it, from a measuring
 /// run of the body (`ColumnGroup::through`): per run of columns, the width those columns had when the body closed and
@@ -200,23 +274,25 @@ fn column_group(grid: Id, column: usize) -> Id {
 /// Closes `frame`, a group a measuring run opened: records its widest width per column for the rows of the real run,
 /// and returns what its rows found. Any other frame found nothing.
 fn close(ctx: &Context, frame: Frame) -> Scoped {
-    let Frame::Group { id, widest, beyond, early, stays, .. } = frame else { return Scoped::default() };
-    let mut widths = HashMap::new();
+    let Frame::Group { id, widest, beyond, early, stays, opened, .. } = frame else { return Scoped::default() };
+    let (mut widths, mut unsettled) = (HashMap::new(), false);
     for (column, width) in widest {
+        let found = column_width(ctx, id, &column).unwrap_or(0.0);
+        let opened = opened.as_ref().and_then(|opened| opened.get(&column)).copied().unwrap_or(0.0);
         // A row whose record a later sweep reused reports nothing there, so the widest of the pass stands.
-        let width = column_width(ctx, id, &column).map_or(width, |found| found.max(width));
+        let width = width.max(found);
         layout_memory::emit_record(ctx, sub(id, &column), layout_memory::Measured::new(Vec2::ZERO, Vec2::new(width, 0.0)));
+        // A row measured beside a label column narrower than the group's final one stacks under the final column, and
+        // its measure is of the other placement. A column this sweep did not widen had its final width for every row.
+        let past = |most: Option<&f32>| most.is_some_and(|most| width > *most);
+        unsettled |= width > opened.max(found) && (past(early.get(&column)) || past(stays.get(&column)));
         widths.insert(column, width);
     }
     let extent = beyond
         .iter()
         .filter_map(|(columns, past)| columns.iter().map(|column| widths.get(column).copied()).sum::<Option<f32>>().map(|sum| sum + past))
         .reduce(f32::max);
-    // A row measured beside a label column narrower than the group's final one stacks under the final column, and
-    // its measure is of the other placement.
-    let wider = |columns: &Columns| columns.iter().any(|(column, most)| widths.get(column).is_some_and(|width| width > most));
-    let early = wider(&early) || wider(&stays);
-    Scoped { extent, unsettled: early.then(|| widths.clone()), widths }
+    Scoped { extent, unsettled: unsettled.then(|| widths.clone()), widths }
 }
 
 /// The widest content per column key of one scope, measured through the same `LayoutMemory` rule as a `Grid`
@@ -239,7 +315,8 @@ impl ColumnGroup {
     /// - `extent`: for each run of columns rows reported reaching past, the sum of those columns' widest widths and the
     ///   most a row reaches past them.
     /// - `unsettled`: the group's widths, when a row of a body inside that shows at its measured width read a narrower
-    ///   column: that body's measure is wrong at these widths, and the caller runs the rows again `seed`ed with them.
+    ///   column: that body's measure is wrong at these widths, and the caller runs the rows again `seed`ed with them
+    ///   (`settle_columns`).
     pub(crate) fn scope_measured<R>(
         ui: &mut Ui,
         key: impl Hash + Debug,
@@ -254,9 +331,17 @@ impl ColumnGroup {
     /// Opens the group `id` at its `seed` widths. Its rows run in the caller, between this and `close_scope`.
     fn open_scope(ctx: &Context, id: Id, seed: Option<Columns>) -> ColumnGroup {
         let depth = layout_memory::depth(ctx);
-        let widest = seed.unwrap_or_default();
         pass_state::with::<Open, _>(ctx, |open| {
-            open.0.push(Frame::Group { id, widest, beyond: HashMap::new(), early: HashMap::new(), stays: HashMap::new(), room: None, depth });
+            open.0.push(Frame::Group {
+                id,
+                widest: seed.clone().unwrap_or_default(),
+                beyond: HashMap::new(),
+                early: HashMap::new(),
+                stays: HashMap::new(),
+                opened: seed.map(Box::new),
+                room: None,
+                depth,
+            });
         });
         ColumnGroup { id, ctx: ctx.clone() }
     }
@@ -275,7 +360,7 @@ impl ColumnGroup {
     /// start at one place. Code of the body outside a cell reads none. Each group opens at its `seed` widths. A
     /// measuring run returns the groups' widths when a cell that shows at its measured width read a column narrower
     /// than its group's final one: that cell's measure is wrong at these widths, and the caller runs the cells again
-    /// seeded with them.
+    /// seeded with them (`settle_columns`).
     pub(crate) fn grid<R>(
         ui: &mut Ui,
         grid: Id,
@@ -288,13 +373,14 @@ impl ColumnGroup {
         let mut seed = seed.unwrap_or_default().into_iter();
         pass_state::with::<Open, _>(&ctx, |open| {
             for column in 0..count {
-                let widest = seed.next().unwrap_or_default();
+                let opened = seed.next();
                 open.0.push(Frame::Group {
                     id: column_group(grid, column),
-                    widest,
+                    widest: opened.clone().unwrap_or_default(),
                     beyond: HashMap::new(),
                     early: HashMap::new(),
                     stays: HashMap::new(),
+                    opened: opened.map(Box::new),
                     room: None,
                     depth,
                 });
@@ -328,6 +414,14 @@ impl ColumnGroup {
     /// bodies that lay out apart from the group run in one (`shared_labels`).
     pub fn barrier<R>(ui: &mut Ui, rows: impl FnOnce(&mut Ui) -> R) -> R {
         Self::framed(ui, Frame::Barrier, rows)
+    }
+
+    /// Measures a field's own content without reading or reporting shared column widths.
+    pub(crate) fn own_content<R>(ctx: &Context, measure: impl FnOnce() -> R) -> R {
+        pass_state::with::<Open, _>(ctx, |open| open.0.push(Frame::Barrier));
+        let result = measure();
+        pass_state::with::<Open, _>(ctx, |open| open.0.pop());
+        result
     }
 
     /// Runs the `rows` of a labelled container's body, or a component's own label step for one of its children: they
@@ -437,28 +531,45 @@ pub(crate) fn ambient_room(ctx: &Context) -> Option<f32> {
     })
 }
 
+/// The offered width of the owning label group, through its plain containers, but not through a grid cell.
+pub(crate) fn ambient_label_room(ctx: &Context) -> Option<f32> {
+    pass_state::with::<Open, _>(ctx, |open| {
+        for frame in open.0.iter().rev() {
+            match frame {
+                Frame::Group { room, .. } => return *room,
+                Frame::Through { .. } => {}
+                Frame::Cell { .. } | Frame::Field | Frame::Barrier => return None,
+            }
+        }
+        None
+    })
+}
+
 /// Reports that a row of the innermost open frame, in a content-sized column, sits after `columns` (in order from the
-/// start edge: a label column, or a menu row's mark and icon columns) and reaches `past` beyond the last of them: for
+/// start edge: a label column, or a menu row's lead column) and reaches `past` beyond the last of them: for
 /// a labelled row the gap and its control. The group's extent sums the columns' widest widths before `past`. Nothing
-/// happens where no group is open or a barrier is.
+/// happens where no group is open or a barrier is, or outside a measuring run: only a group's measuring run reads the
+/// reaches (`close`, `close_through`).
 #[doc(hidden)]
 pub fn report_beyond(ctx: &Context, columns: &[ColumnKey], past: f32) {
+    if !crate::runtime::measure::active(ctx) {
+        return;
+    }
     if let Some((_, frame)) = pass_state::with::<Open, _>(ctx, |open| open.innermost(columns)) {
-        report(ctx, frame, Report::Beyond(columns.to_vec(), past));
+        layout_memory::contribute(ctx, Arc::new(Reported { group: frame, report: Report::Beyond(columns.to_vec(), past) }));
     }
 }
 
 fn shared_width(ctx: &Context, group: Id, column: &ColumnKey, content: f32) -> f32 {
-    let so_far = report(ctx, group, Report::Width(column.clone(), content)).unwrap_or(content);
+    let (so_far, depth) = report_width(ctx, group, column, content).map_or((content, None), |(width, depth)| (width, Some(depth)));
     let width = column_width(ctx, group, column).map_or(so_far, |found| found.max(so_far));
+    // A real run's read is an input of the memoized views around it: a view whose column has another width runs.
+    // A measuring run reads widths still in flux, which its measure keys on instead.
+    if !crate::runtime::measure::active(ctx) {
+        replay::note_column(ctx, || replay::ColumnRead::new(sub(group, column), width));
+    }
     // The rows' measures depend on the width as well as on their room: a sweep that has seen only some of the labels
     // gives a narrower one.
-    let depth = pass_state::with::<Open, _>(ctx, |open| {
-        open.0.iter().rev().find_map(|frame| match frame {
-            Frame::Group { id, depth, .. } if *id == group => Some(*depth),
-            _ => None,
-        })
-    });
     match depth {
         Some(depth) => layout_memory::read_input(ctx, depth, sub(group, column), width),
         None => width,

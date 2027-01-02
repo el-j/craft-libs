@@ -293,6 +293,13 @@ impl Package {
         Ok(())
     }
 
+    pub(crate) fn unambiguous_part_name(&self, name: &str) -> Option<&str> {
+        if self.opc.has_ambiguous_spelling(name) {
+            return None;
+        }
+        self.opc.canonical(name)
+    }
+
     /// Part bytes by name (leading `/` ignored; case-insensitive).
     pub fn get(&self, name: &str) -> Option<&[u8]> {
         self.opc.get(name)
@@ -326,6 +333,19 @@ impl Package {
         match self.get(name) {
             Some(b) => {
                 let (el, count) = xml::parse_counted(b, self.budget.get().min(xml::MAX_ELEMENTS))?;
+                self.charge(count)?;
+                Ok(Some(el))
+            }
+            None => Ok(None),
+        }
+    }
+
+    /// [`Package::xml`] with the names and namespace declarations as written
+    /// ([`xml::parse_as_written_counted`]), charged against the same budget.
+    pub(crate) fn xml_as_written(&self, name: &str) -> Result<Option<craft_xml::El>, DocxError> {
+        match self.get(name) {
+            Some(b) => {
+                let (el, count) = xml::parse_as_written_counted(b, self.budget.get().min(xml::MAX_ELEMENTS))?;
                 self.charge(count)?;
                 Ok(Some(el))
             }
