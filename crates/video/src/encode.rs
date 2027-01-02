@@ -1281,7 +1281,7 @@ mod tests {
         }
 
         let cfg = TrackEncoderConfig::new(CodecId::Mpeg4Video, 64, 64, 131_070, 2);
-        assert!(TrackEncoder::new(cfg).is_ok());
+        TrackEncoder::new(cfg).unwrap();
     }
 
     #[cfg(feature = "apv-encode")]
@@ -1299,11 +1299,11 @@ mod tests {
 
         let mut exact_minimum = TrackEncoderConfig::new(CodecId::Apv, 64, 64, 12_875, 512);
         exact_minimum.bitrate_kbps = Some(103);
-        assert!(TrackEncoder::new(exact_minimum).is_ok());
+        TrackEncoder::new(exact_minimum).unwrap();
 
         let mut exact_maximum = TrackEncoderConfig::new(CodecId::Apv, 64, 64, 1, 1);
         exact_maximum.bitrate_kbps = Some(512_000);
-        assert!(TrackEncoder::new(exact_maximum.clone()).is_ok());
+        TrackEncoder::new(exact_maximum.clone()).unwrap();
 
         exact_maximum.bitrate_kbps = Some(512_001);
         assert!(matches!(TrackEncoder::new(exact_maximum), Err(VideoError::Unsupported(_))));
@@ -1327,7 +1327,7 @@ mod tests {
         cfg.bframes = Some(1);
         assert!(matches!(TrackEncoder::new(cfg.clone()), Err(VideoError::Unsupported(_))), "baseline has no B-frames");
         cfg.bframes = Some(0);
-        assert!(TrackEncoder::new(cfg).is_ok(), "baseline without B-frames is fine");
+        TrackEncoder::new(cfg).expect("baseline without B-frames is fine");
     }
 
     #[cfg(feature = "mpeg2-encode")]
@@ -1416,7 +1416,7 @@ mod tests {
         assert!(matches!(encode(BT709, ColorTags { matrix: 6, ..BT709 }), Err(VideoError::Frame(_))));
         assert!(matches!(encode(ColorTags::UNSPECIFIED, BT601), Err(VideoError::Frame(_))), "the default configuration signals BT.709");
         for (config, input) in [(BT601, BT601), (BT709, ColorTags::UNSPECIFIED), (ColorTags::UNSPECIFIED, BT709)] {
-            assert!(encode(config, input).is_ok(), "{config:?} accepts {input:?}");
+            encode(config, input).unwrap_or_else(|e| panic!("{config:?} accepts {input:?}: {e}"));
         }
     }
 
@@ -1440,7 +1440,7 @@ mod tests {
         ] {
             let mut cfg = TrackEncoderConfig::new(codec, 64, 64, 25, 1);
             cfg.color = ColorTags { primaries: 1, transfer: 1, matrix: 1, full_range: false };
-            assert!(TrackEncoder::new(cfg.clone()).unwrap().encode(&frame, 0).is_ok(), "{codec:?} accepts unspecified input");
+            TrackEncoder::new(cfg.clone()).unwrap().encode(&frame, 0).unwrap_or_else(|e| panic!("{codec:?} accepts unspecified input: {e}"));
             frame.color.matrix = 6;
             assert!(matches!(TrackEncoder::new(cfg).unwrap().encode(&frame, 0), Err(VideoError::Frame(_))), "{codec:?}");
         }
