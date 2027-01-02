@@ -308,7 +308,7 @@ fn bad_configurations_and_frames_are_errors() {
     assert_eq!(new(17, 16), Some(Error::InvalidDimensions(17, 16)));
     assert_eq!(new(8192, 16), Some(Error::InvalidDimensions(8192, 16)));
     assert_eq!(new(976, 960), Some(Error::InvalidDimensions(976, 960)));
-    assert!(Encoder::new(EncoderConfig::new(960, 960, 25, 1)).is_ok());
+    Encoder::new(EncoderConfig::new(960, 960, 25, 1)).unwrap();
     assert!(matches!(Encoder::new(EncoderConfig::new(16, 16, 0, 1)), Err(Error::InvalidFrameRate(0, 1))));
     assert!(matches!(Encoder::new(EncoderConfig::new(16, 16, 70000, 1)), Err(Error::InvalidFrameRate(..))));
     assert!(Encoder::new(EncoderConfig::new(16, 16, 140000, 2)).is_err());
@@ -591,7 +591,7 @@ fn asp_config_validation() {
     cfg.height = 576;
     assert!(matches!(Encoder::with_asp(cfg.clone(), asp.clone()), Err(Error::InvalidDimensions(..))));
     cfg.width = 720;
-    assert!(Encoder::with_asp(cfg, asp).is_ok());
+    Encoder::with_asp(cfg, asp).unwrap();
 }
 
 #[test]
@@ -619,6 +619,6 @@ fn asp_options_that_would_have_no_effect_are_refused() {
         *(if non_intra { &mut asp.non_intra_matrix } else { &mut asp.intra_matrix }) = Some(matrix);
         assert!(matches!(Encoder::with_asp(EncoderConfig::new(32, 32, 25, 1), asp.clone()), Err(Error::InvalidConfig(_))));
         asp.mpeg_quant = true;
-        assert!(Encoder::with_asp(EncoderConfig::new(32, 32, 25, 1), asp).is_ok());
+        Encoder::with_asp(EncoderConfig::new(32, 32, 25, 1), asp).unwrap();
     }
 }
