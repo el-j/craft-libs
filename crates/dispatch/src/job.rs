@@ -1791,7 +1791,7 @@ mod tests {
         assert!(SourceSelection { pages: Some((0, 1)), ..Default::default() }.validate().is_err());
         assert!(SourceSelection { layers: Some(vec![]), ..Default::default() }.validate().is_err());
         assert!(SourceSelection { sequence: Some(" ".into()), ..Default::default() }.validate().is_err());
-        assert!(SourceSelection { sequence: Some("Main".into()), pages: Some((1, 2)), layers: Some(vec!["a".into()]) }.validate().is_ok());
+        SourceSelection { sequence: Some("Main".into()), pages: Some((1, 2)), layers: Some(vec!["a".into()]) }.validate().unwrap();
         let json = serde_json::to_string(&OutputTarget::default()).unwrap_or_default();
         let back: OutputTarget =
             serde_json::from_str(&json.replace(",\"selection\":{\"sequence\":null,\"pages\":null,\"layers\":null}", "")).unwrap();
@@ -1846,11 +1846,11 @@ mod tests {
     #[test]
     fn test_validation_rejects_bad_version_quality_and_rates() {
         let file = r#"{"type":"file","path":"/a.mov"}"#;
-        assert!(CraftJobSpec::from_json(&minimal_spec(file, "", "1.7.2")).is_ok());
+        CraftJobSpec::from_json(&minimal_spec(file, "", "1.7.2")).unwrap();
         for version in ["", "2.0.0", "x"] {
             assert!(CraftJobSpec::from_json(&minimal_spec(file, "", version)).is_err(), "version {version:?}");
         }
-        assert!(CraftJobSpec::from_json(&minimal_spec(file, r#","imageQuality":100"#, "1.0.0")).is_ok());
+        CraftJobSpec::from_json(&minimal_spec(file, r#","imageQuality":100"#, "1.0.0")).unwrap();
         for q in [0, 101] {
             assert!(CraftJobSpec::from_json(&minimal_spec(file, &format!(r#","imageQuality":{q}"#), "1.0.0")).is_err(), "quality {q}");
         }
@@ -1873,7 +1873,7 @@ mod tests {
         for id in ["b", "c"] {
             spec.targets.push(OutputTarget { target_id: id.into(), ..spec.targets[0].clone() });
         }
-        assert!(spec.validate().is_ok());
+        spec.validate().unwrap();
         spec.targets[2].target_id = spec.targets[0].target_id.clone();
         assert!(spec.validate().is_err());
     }

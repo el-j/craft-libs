@@ -244,7 +244,7 @@ mod tests {
     fn decoded_rates_must_be_positive() {
         let decoded: Rational64 = serde_json::from_str(r#"{"num":25,"den":0}"#).unwrap();
         assert!(decoded.validate_positive("frameRate").is_err());
-        assert!(Rational64::FPS_29_97.validate_positive("frameRate").is_ok());
+        Rational64::FPS_29_97.validate_positive("frameRate").unwrap();
     }
 
     #[test]
@@ -252,16 +252,16 @@ mod tests {
         let rate = Rational64::FPS_29_97;
         assert!(MediaTimecode::parse_smpte("00:01:00;00", rate).is_err());
         assert!(MediaTimecode::parse_smpte("00:01:00;01", rate).is_err());
-        assert!(MediaTimecode::parse_smpte("00:01:00;02", rate).is_ok());
-        assert!(MediaTimecode::parse_smpte("00:01:00;02", Rational64 { num: 60_000, den: 2_002 }).is_ok());
+        MediaTimecode::parse_smpte("00:01:00;02", rate).unwrap();
+        MediaTimecode::parse_smpte("00:01:00;02", Rational64 { num: 60_000, den: 2_002 }).unwrap();
         assert!(MediaTimecode::parse_smpte("00:01:00;01", Rational64 { num: 60_000, den: 2_002 }).is_err());
-        assert!(MediaTimecode::parse_smpte("00:00:00;29", Rational64 { num: 9_222_000_000_000_000_000, den: 307_707_400_000_000_000 }).is_ok());
-        assert!(MediaTimecode::parse_smpte("00:00:00:00", Rational64 { num: i64::MAX - 1, den: i64::MAX }).is_ok());
+        MediaTimecode::parse_smpte("00:00:00;29", Rational64 { num: 9_222_000_000_000_000_000, den: 307_707_400_000_000_000 }).unwrap();
+        MediaTimecode::parse_smpte("00:00:00:00", Rational64 { num: i64::MAX - 1, den: i64::MAX }).unwrap();
         assert!(MediaTimecode::parse_smpte("00:00:00:01", Rational64 { num: i64::MAX - 1, den: i64::MAX }).is_err());
-        assert!(MediaTimecode::parse_smpte("00:00:00:00", Rational64 { num: 1, den: i64::MAX }).is_ok());
+        MediaTimecode::parse_smpte("00:00:00:00", Rational64 { num: 1, den: i64::MAX }).unwrap();
         assert!(MediaTimecode::parse_smpte("00:00:00:01", Rational64 { num: 1, den: i64::MAX }).is_err());
         assert_eq!(MediaTimecode::new(0, 0, 1, 0, false, Rational64 { num: 1, den: i64::MAX }).to_frame_index(), 1);
-        assert!(MediaTimecode::parse_smpte("00:10:00;00", rate).is_ok());
+        MediaTimecode::parse_smpte("00:10:00;00", rate).unwrap();
         assert!(MediaTimecode::parse_smpte("00:01:00;02", Rational64::FPS_25).is_err(), "drop-frame needs 29.97/59.94");
         assert!(MediaTimecode::parse_smpte("00:00:00:25", Rational64::FPS_25).is_err(), "frame beyond the rate");
     }
