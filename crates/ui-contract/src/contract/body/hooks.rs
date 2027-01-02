@@ -1326,9 +1326,13 @@ impl BodyHooks<'_> {
         self.read_thickness(&env.tokens);
         self.row = env.tokens.size.control.md;
         let Some(scroll) = scroll else { return };
-        // A layer opening resets saved scrolling unless the body already has an explicit reset.
-        let opening = match props.mount {
-            Mount::Layer(_) => crate::runtime::overlay::appears(&ctx, id, false),
+        // A layer opening resets saved scrolling unless the body already has an explicit reset. A viewport mount opens in
+        // its own window, or as its fallback layer in this one. A layer that fades out keeps its place.
+        let opening = match &props.mount {
+            Mount::Viewport { spec, .. } if windows::mount_window(&ctx, id, spec.as_ref()) => {
+                crate::runtime::overlay::appears_in_own_window(&ctx, id)
+            }
+            Mount::Layer(_) | Mount::Viewport { .. } => crate::runtime::overlay::appears(&ctx, id, !self.open),
             _ => crate::runtime::overlay::drawing_parent(&ctx).is_some_and(|layer| crate::runtime::overlay::opening(&ctx, layer)),
         };
         // A reset still pending from `reset_scroll` (held while the layer exits) is not reset again on opening; it ends
@@ -1517,7 +1521,7 @@ impl BodyHooks<'_> {
         if props.collapse.is_some() && core.activation().is_some_and(|activation| activation.by_key) {
             self.open = !self.open;
         }
-        self.band_double(core);
+        self.band_double(props, core);
         self.surface_press(surface, core);
         let band = props.header.is_some_and(|header| header.band == DragBand::Move);
         if (band || matches!(props.mount, Mount::Viewport { .. } | Mount::Window { .. }))
@@ -1692,7 +1696,7 @@ impl BodyHooks<'_> {
 
     /// A label group settles its columns before a measure inside stands: when a row of a body that shows at its
     /// measured width read a column narrower than the group's widest, the sweep is taken back and the content runs
-    /// once more with the group opened at the widths the first sweep found.
+    /// again with the group opened at the widths that sweep found (`layout::settle_columns`).
     // The draft's locals, which opt-level 2 would merge into `sweeps`, on the stack of every measuring run below.
     #[inline(never)]
     fn settling_sweeps(
@@ -1703,19 +1707,21 @@ impl BodyHooks<'_> {
         values: &AppValues,
     ) {
         let ctx = at.ui.ctx().clone();
-        let (unsettled, _) = crate::contract::draft(
-            &ctx,
-            || {
-                self.sweep(pass, at, (layer, rect), values);
-                self.unsettled.take()
-            },
-            Option::is_none,
-        );
-        if let Some(widths) = unsettled {
-            (self.settle, self.reached) = (Some(widths), None);
-            self.sweep(pass, at, (layer, rect), values);
-            (self.settle, self.unsettled) = (None, None);
-        }
+        layout::settle_columns(|seed, stands| {
+            if seed.is_some() {
+                (self.settle, self.reached) = (seed, None);
+            }
+            let (unsettled, _) = crate::contract::draft(
+                &ctx,
+                || {
+                    self.sweep(pass, at, (layer, rect), values);
+                    self.unsettled.take()
+                },
+                |unsettled| stands || unsettled.is_none(),
+            );
+            ((), unsettled)
+        });
+        self.settle = None;
     }
 
     /// Opens the measuring run of `cx`'s container: its rect at the room's start edge, which `cx` takes, and the layer
@@ -2420,6 +2426,7 @@ impl BodyHooks<'_> {
             enabled: resolved.enabled,
             size: resolved.size,
             control_min: scope::measured_control_min(ctx, id),
+            reports_control_min: true,
             leaf: false,
             in_column: self.in_column,
             claims: false,
@@ -3288,10 +3295,14 @@ impl BodyHooks<'_> {
         Box::new(MeasurePlan { ctx, id, key, tolerance, pad, vertical, scrolled_share, reused })
     }
 
-    /// A record that serves: it stands for the run, and a kept one is noted under this run's inputs too.
+    /// A record that serves: it stands for the run, and a kept one is noted under this run's inputs too. The controls
+    /// inside do not run, so a measuring run around the container gives its label scope what they reported before.
     fn take_reused(&mut self, plan: &MeasurePlan, (took, found): (Vec2, bool)) -> Vec2 {
         if found {
             layout_memory::kept_also_under(&plan.ctx, plan.id, plan.key.clone());
+            if !crate::runtime::measure::outermost(&plan.ctx) {
+                scope::report_again(&plan.ctx, plan.id);
+            }
         }
         took
     }
